@@ -108,6 +108,9 @@ void Cloth::build(const ClothPlace& pl, const std::string& root) {
         if (px) {
             std::vector<unsigned char> v(px, px + (size_t)w * h * 4);
             stbi_image_free(px);
+            size_t holes = 0;
+            for (size_t q = 3; q < v.size(); q += 4) holes += v[q] < 128;
+            cut_ = holes > v.size() / 4 / 200;
             tex_ = makeTex(v, w, h, true);
         }
     }
@@ -163,7 +166,7 @@ void Cloth::step(float dt, const World& w, const std::vector<const CharacterBody
         t += h;
         // vento: só a parte que bate de frente no pano empurra (por triângulo), com rajadas
         std::vector<glm::vec3> force(p_.size(), glm::vec3(0.0f, -9.81f * massPt, 0.0f));
-        if (wind.on && wind.strength > 0.0f) {
+        if (wind.on) { // sem vento ainda freia o pano no ar (aba do casaco voa para trás ao correr)
             const glm::vec3 wd(std::sin(wind.dir), 0.0f, std::cos(wind.dir));
             for (int j = 0; j + 1 < ny_; ++j)
                 for (int i = 0; i + 1 < nx_; ++i) {
@@ -226,6 +229,13 @@ void Cloth::step(float dt, const World& w, const std::vector<const CharacterBody
             };
             for (const Box* b : near) boxOut(b->min, b->max);
             for (const auto& [mn, mx] : movers) boxOut(mn, mx);
+            for (const Capsule& c : capsules) {
+                glm::vec3 ab = c.b - c.a;
+                float s = glm::clamp(glm::dot(q - c.a, ab) / std::max(glm::dot(ab, ab), 1e-8f), 0.0f, 1.0f);
+                glm::vec3 cp = c.a + ab * s, d = q - cp;
+                float dist = glm::length(d);
+                if (dist < c.r && dist > 1e-5f) q = cp + d / dist * c.r;
+            }
             for (const CharacterBody* c : bodies) {
                 const float r = c->radius + 0.06f;
                 glm::vec3 a = c->pos + glm::vec3(0.0f, r, 0.0f), b = c->pos + glm::vec3(0.0f, c->height - r * 0.5f, 0.0f);
@@ -262,14 +272,25 @@ void Cloth::upload() {
             o.pos[0] = q.x; o.pos[1] = q.y; o.pos[2] = q.z;
             o.nrm[0] = n.x; o.nrm[1] = n.y; o.nrm[2] = n.z;
             const float tile = std::max(0.05f, place_.tile);
-            o.uv[0] = (float)i / (nx_ - 1) * place_.width / tile;
-            o.uv[1] = (float)j / (ny_ - 1) * place_.height / tile;
+            o.uv[0] = (float)i / (nx_ - 1) * (place_.tile < 0.0f ? 1.0f : place_.width / tile); // tile < 0: a imagem cobre o pano uma vez
+            o.uv[1] = (float)j / (ny_ - 1) * (place_.tile < 0.0f ? 1.0f : place_.height / tile);
             o.tan[0] = t.x; o.tan[1] = t.y; o.tan[2] = t.z; o.tan[3] = 1.0f;
             o.bones[0] = o.bones[1] = o.bones[2] = o.bones[3] = 0;
             o.weights[0] = 1.0f; o.weights[1] = o.weights[2] = o.weights[3] = 0.0f;
         }
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     glBufferSubData(GL_ARRAY_BUFFER, 0, v.size() * sizeof(Vertex), v.data());
+}
+
+void Cloth::attach(const std::vector<glm::vec3>& top, bool snap) {
+    if ((int)top.size() != nx_ || p_.empty()) return;
+    for (int i = 0; i < nx_; ++i) pin_[i] = top[i];
+    if (!snap) return;
+    for (int j = 0; j < ny_; ++j)
+        for (int i = 0; i < nx_; ++i) {
+            int k = j * nx_ + i;
+            p_[k] = prev_[k] = top[i] - glm::vec3(0.0f, place_.height * j / (ny_ - 1), 0.0f);
+        }
 }
 
 void Cloth::draw() const {

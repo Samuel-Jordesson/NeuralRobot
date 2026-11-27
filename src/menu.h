@@ -14,7 +14,8 @@ bool init(GLFWwindow* win, bool installCallbacks);
 void shutdown();
 void beginFrame();
 // Desenha o menu. 'changed' fica true quando alguma opção foi mexida.
-Action drawPauseMenu(GraphicsSettings& gs, bool& changed);
+// asWindow: só as opções, numa janela no meio da tela (botão Configurações do editor); fechar = Resume.
+Action drawPauseMenu(GraphicsSettings& gs, bool& changed, bool asWindow = false);
 // Menu de pausa do jogo (Esc): Continuar, Configurações e Sair no centro; configurações simples.
 Action drawGameMenu(GraphicsSettings& gs, bool& changed);
 void drawFps(float fps, float frameMs);

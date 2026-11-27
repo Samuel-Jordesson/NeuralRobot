@@ -61,6 +61,8 @@ add_executable(ga
   src/mocap_live.cpp
   src/qrcode.cpp
   src/soldiers.cpp
+  src/robot.cpp
+  src/coat.cpp
   src/builder.cpp
   src/loadout.cpp
   src/gun_handling.cpp

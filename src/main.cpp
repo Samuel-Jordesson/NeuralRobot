@@ -42,6 +42,8 @@
 #include "ragdoll.h"
 #include "renderer.h"
 #include "skeleton.h"
+#include "coat.h"
+#include "robot.h"
 #include "soldiers.h"
 #include "table.h"
 #include "terrain.h"
@@ -366,6 +368,11 @@ int main(int argc, char** argv) {
     int sceneId = -1;
     SoldierAssets soldierAssets;
     if (!soldierAssets.load(root)) return 1;
+    RobotAssets robotAssets;
+    const bool robotOk = robotAssets.load(root);
+    RobotCrew robots;
+    Coat coat;
+    coat.load(root, skeleton);
     Squad squad;
     Weapon enemyFx; // tiros dos soldados
     CharacterBody body;
@@ -532,7 +539,7 @@ int main(int argc, char** argv) {
         world.terrain = &terrain;
         scene.vista = id == SceneCasa; // fundo gerado (morros com mata, serras e montanhas)
         scene.vistaTree = nullptr;
-        scene.vistaAtlas = scene.vista ? root + "/textures/casa_velha/mata_atlas.png" : ""; // árvores e coqueiros com sol
+        scene.vistaAtlas = ""; // sem paredão de árvores no fundo: as árvores são postas com o pincel
         scene.terrain = &terrain;
         scene.paint = &paint;
         const glm::vec3 start = L.start;
@@ -560,6 +567,7 @@ int main(int argc, char** argv) {
             loadout.items.push_back(it);
         }
         squad.init(&soldierAssets, defs[1], arena.spawns, arena.spawnYaw);
+        robots.init(robotOk ? &robotAssets : nullptr, arena.robots);
         handling = GunHandling();
         weapon = Weapon();
         enemyFx = Weapon();
@@ -829,6 +837,7 @@ int main(int argc, char** argv) {
         for (float t = 0.0f; t < args.npcTime; t += 1.0f / 60.0f) {
             arena.door.update(world, squad.aliveBodies(), 1.0f / 60.0f);
             for (Door& d : arena.extraDoors) d.update(world, squad.aliveBodies(), 1.0f / 60.0f);
+            robots.update(1.0f / 60.0f);
             squad.update(world, {args.pos, glm::vec3(0.0f), true}, enemyFx, 1.0f / 60.0f);
             enemyFx.update(world, t + 1.0f / 60.0f < args.npcTime ? 1.0f / 60.0f : 0.0f);
         }
@@ -847,6 +856,26 @@ int main(int argc, char** argv) {
         scene.actors.clear();
         scene.panels.clear();
         squad.addToScene(scene, gunMeshes[1]);
+        robots.addToScene(scene);
+        if (coat.ok()) { // casaco: assenta as abas antes da foto
+            const char* run = std::getenv("GA_COATRUN"); // depuração: "clipe velocidade" corre antes da foto
+            char clip[16] = "run";
+            float spd = 0.0f;
+            if (run) std::sscanf(run, "%15s %f", clip, &spd);
+            const glm::vec3 fwd = glm::vec3(model[2]);
+            for (int f = 0; f < 150; ++f) {
+                glm::mat4 m = model;
+                if (run) {
+                    animator.forceClip(clip, std::fmod(f / 60.0f * 1.3f, 1.0f), f / 60.0f);
+                    Pose rp = animator.pose();
+                    computeGlobals(skeleton, rp, globals);
+                    computeSkinMatrices(skeleton, globals, skin);
+                    m = glm::translate(glm::mat4(1.0f), fwd * (spd * (f - 149) / 60.0f)) * model;
+                }
+                coat.update(skeleton, m, skin, world, Wind(), 1.0f / 60.0f, f / 60.0f);
+            }
+            coat.addToScene(scene, model, skin);
+        }
         arena.door.addPanels(scene.panels);
         for (const Door& d : arena.extraDoors) d.addPanels(scene.panels);
         sceneLights();
@@ -985,6 +1014,9 @@ int main(int argc, char** argv) {
     bool feetLockWant = false;
     glm::vec3 feetLockPos[2] = {glm::vec3(0.0f), glm::vec3(0.0f)};
     int comboStage = 0;          // 0 parado, 1 primeiro golpe, 2 segundo golpe
+    // andando/correndo: o golpe vale só da cintura para cima (pernas continuam na locomoção)
+    bool comboMoving = false;
+    float comboUpperOnly = 0.0f; // 0 = golpe de corpo inteiro (parado), 1 = só tronco e braços
     float comboT = 0.0f, comboExitT = -1.0f, hitStop = 0.0f, comboYaw = 0.0f;
     bool comboQueued = false, comboHit1 = false, comboHit2 = false;
     int comboTarget = -1;
@@ -1327,6 +1359,7 @@ int main(int argc, char** argv) {
             if (comboStage == 0 || (comboStage == 2 && comboT >= kComboCancel)) { // começa (ou recomeça no fim)
                 comboStage = 1;
                 comboT = kComboStart;
+                comboUpperOnly = glm::length(glm::vec2(body.vel.x, body.vel.z)) > 0.3f ? 1.0f : 0.0f; // já em movimento
                 comboExitT = -1.0f;
                 comboQueued = comboHit1 = comboHit2 = false;
                 comboTarget = pickComboTarget();
@@ -1504,7 +1537,9 @@ int main(int argc, char** argv) {
         float wishSpeed = run ? animator.runSpeed() : animator.walkSpeed();
         bool jump = key(GLFW_KEY_SPACE) > 0;
         float standDist = 0.0f;
-        if (fightT >= 0.0f || comboStage > 0) { // lutando: o clipe manda no corpo
+        if (getenv("GA_COMBORUN")) { move = camF; run = getenv("GA_COMBORUN")[0] == '2'; wishSpeed = run ? animator.runSpeed() : animator.walkSpeed(); } // depuração: anda/corre sozinho
+        comboMoving = comboStage > 0 && glm::length(move) > 0.1f; // socando em movimento: as pernas seguem
+        if (fightT >= 0.0f || (comboStage > 0 && !comboMoving)) { // lutando parado: o clipe manda no corpo
             move = glm::vec3(0.0f);
             jump = false;
         }
@@ -1779,8 +1814,13 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            body.vel.x = body.vel.z = 0.0f;
-            charYaw = comboYaw;
+            comboUpperOnly = glm::clamp(comboUpperOnly + (comboMoving ? 1.0f : -1.0f) * dt * 7.0f, 0.0f, 1.0f);
+            if (!comboMoving) {
+                body.vel.x = body.vel.z = 0.0f;
+                charYaw = comboYaw;
+            } else {
+                comboYaw = charYaw; // correndo: o corpo vai para onde anda e o golpe sai para a frente
+            }
             if (getenv("GA_COMBO")) { cam.yaw = comboYaw + 1.45f; cam.pitch = 0.12f; } // depuração: vista de lado
             // golpe acerta: o inimigo mais perto na frente, até 1,3 m
             auto strike = [&](bool uppercut) {
@@ -1829,7 +1869,8 @@ int main(int argc, char** argv) {
             float in = glm::smoothstep(kComboStart, kComboStart + 0.08f, comboT); // entra rápido, já no meio do golpe
             float out = comboExitT >= 0.0f ? 1.0f - glm::smoothstep(comboExitT, comboExitT + kComboOut, comboT)
                                            : glm::smoothstep(0.0f, 0.4f, comboClip.duration - comboT);
-            if (feetLockW <= 0.0f && (comboExitT >= 0.0f || comboT > comboClip.duration - 0.4f)) feetLockWant = true; // começou a sair
+            if (!comboMoving && feetLockW <= 0.0f && (comboExitT >= 0.0f || comboT > comboClip.duration - 0.4f))
+                feetLockWant = true; // começou a sair (parado)
             comboW = in * out;
             if ((comboExitT >= 0.0f && comboT >= comboExitT + kComboOut) || comboT >= comboClip.duration) {
                 comboStage = 0;
@@ -1842,7 +1883,7 @@ int main(int argc, char** argv) {
         bool moving = glm::length(move) > 0.1f;
         if (fightT >= 0.0f) {
             charYaw = fightYaw;
-        } else if (comboStage > 0) {
+        } else if (comboStage > 0 && !comboMoving) {
             charYaw = comboYaw;
         } else if (vaultOn) {
             charYaw = vaultYaw;
@@ -1947,7 +1988,18 @@ int main(int argc, char** argv) {
         }
         if (transW > 0.001f) pose = blendPose(pose, transPose, transW); // entrando/saindo da cobertura
         if (fightW > 0.001f) pose = blendPose(pose, fightPose, fightW);  // luta sem arma
-        if (comboW > 0.001f) pose = blendPose(pose, comboPose, comboW);  // socos (clique)
+        if (comboW > 0.001f) { // socos (clique): parado o corpo inteiro; andando/correndo só da cintura para cima
+            const float legsW = comboW * (1.0f - comboUpperOnly);
+            for (int b = 0; b < BONE_COUNT; ++b) {
+                const bool lower = b == HIPS || (b >= THIGH_L && b <= FOOT_R);
+                const float w = lower ? legsW : comboW;
+                if (w <= 0.001f) continue;
+                glm::quat q = comboPose.rot[b];
+                if (glm::dot(q, pose.rot[b]) < 0.0f) q = -q;
+                pose.rot[b] = glm::normalize(glm::slerp(pose.rot[b], q, w));
+            }
+            pose.rootOffset = glm::mix(pose.rootOffset, comboPose.rootOffset, legsW);
+        }
         // parkour: pose dos clipes por cima da animação (entra e sai misturando)
         if (runJumpOn) {
             // entra em ~0,15 s a partir do começo e sai nos últimos 0,3 s (aterrissagem -> corrida)
@@ -2186,6 +2238,7 @@ int main(int argc, char** argv) {
             arena.door.update(world, pushers, dt);
             for (Door& d : arena.extraDoors) d.update(world, pushers, dt);
             assets.stepDynamics(world, scene.props, pushers, dt); // objetos com física
+            robots.update(dt);
             float hurt = squad.update(world, {visualPos, body.vel, playerAlive, 1.3f - coverCrouch * 0.95f}, enemyFx, dt);
             enemyFx.update(world, dt);
 #if GA_EDITOR
@@ -2257,6 +2310,7 @@ int main(int argc, char** argv) {
             scene.actors.clear();
             scene.panels.clear();
             squad.addToScene(scene, gunMeshes[1]);
+        robots.addToScene(scene);
             arena.door.addPanels(scene.panels);
             for (const Door& d : arena.extraDoors) d.addPanels(scene.panels);
             sceneLights();
@@ -2328,6 +2382,17 @@ int main(int argc, char** argv) {
                 int ww, wh;
                 glfwGetWindowSize(win, &ww, &wh);
                 scene.proj = freeEdit.viewportFix((float)ww, (float)wh, (float)fbw / std::max(1, fbh)) * scene.proj;
+            }
+            // casaco do personagem: malha nos ossos + abas de pano simuladas
+            if (coat.ok() && scene.bones && scene.character == &character) {
+                Wind cw;
+                cw.on = gfx.wind;
+                cw.strength = gfx.windStrength;
+                cw.dir = glm::radians(gfx.windDir);
+                cw.gust = gfx.windGust;
+                coat.update(skeleton, scene.characterModel, scene.bones, world, cw,
+                            (freeEdit.active() || animEdit.active()) ? realDt : dt, (float)glfwGetTime());
+                coat.addToScene(scene, scene.characterModel, scene.bones);
             }
             // tecidos: gravidade, vento (Configurações) e quem encosta (no editor também, para ver o vento)
             if (!cloths.empty()) {
@@ -2477,7 +2542,7 @@ int main(int argc, char** argv) {
                 }
                 if (editorSettings && freeEdit.active()) {
                     bool changed = false;
-                    menu::Action act = menu::drawPauseMenu(gfx, changed);
+                    menu::Action act = menu::drawPauseMenu(gfx, changed, true);
                     if (act == menu::Action::Resume || act == menu::Action::FreeEdit) editorSettings = false;
                     else if (act == menu::Action::Quit) glfwSetWindowShouldClose(win, 1);
                     else if (act == menu::Action::Compile) { saveGunTuning(weaponsPath); builder::start(root); editorSettings = false; }

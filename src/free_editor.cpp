@@ -1,3 +1,4 @@
+#include <map>
 #include "free_editor.h"
 #include "terrain.h"
 
@@ -1241,8 +1242,71 @@ void FreeEditor::startImport(bool image) {
 
 // ---------------------------------------------------------------- interface
 namespace {
-const ImVec4 kBg(0.10f, 0.10f, 0.11f, 1.0f), kPanel(0.14f, 0.14f, 0.15f, 1.0f), kHeader(0.19f, 0.19f, 0.21f, 1.0f),
-    kAccentV(0.95f, 0.62f, 0.16f, 1.0f);
+const ImVec4 kBg(0.065f, 0.065f, 0.07f, 1.0f), kPanel(0.095f, 0.095f, 0.10f, 1.0f), kHeader(0.135f, 0.135f, 0.145f, 1.0f),
+    kAccentV(0.96f, 0.96f, 0.96f, 1.0f);
+std::string g_uiRoot; // raiz do projeto, para achar os ícones
+
+// Ícones 3D da barra (textures/ui/icons/<id>.png, Fluent Emoji 3D, licença MIT); 0 = desenha o vetorial.
+unsigned toolIcon(const std::string& id) {
+    static std::map<std::string, unsigned> cache;
+    auto it = cache.find(id);
+    if (it != cache.end()) return it->second;
+    unsigned t = 0;
+    int w, h, ch;
+    if (unsigned char* px = stbi_load((g_uiRoot + "/textures/ui/icons/" + id + ".png").c_str(), &w, &h, &ch, 4)) {
+        t = makeTexture2D(px, w, h, false);
+        stbi_image_free(px);
+    }
+    cache[id] = t;
+    return t;
+}
+
+// Tema do editor: cinza, preto e branco, cantos arredondados. Guarda o estilo do jogo e devolve no fim.
+struct EditorTheme {
+    ImGuiStyle saved;
+    EditorTheme() : saved(ImGui::GetStyle()) {
+        ImGuiStyle& st = ImGui::GetStyle();
+        st.FrameRounding = 6.0f; st.WindowRounding = 0.0f; st.ChildRounding = 6.0f; st.PopupRounding = 6.0f;
+        st.GrabRounding = 6.0f; st.TabRounding = 6.0f; st.ScrollbarRounding = 6.0f;
+        st.FrameBorderSize = 0.0f; st.WindowBorderSize = 0.0f;
+        ImVec4* c = st.Colors;
+        auto g = [](float v, float a = 1.0f) { return ImVec4(v, v, v, a); };
+        c[ImGuiCol_Text] = g(0.92f);
+        c[ImGuiCol_TextDisabled] = g(0.50f);
+        c[ImGuiCol_WindowBg] = g(0.095f);
+        c[ImGuiCol_ChildBg] = g(0.0f, 0.0f);
+        c[ImGuiCol_PopupBg] = g(0.11f, 0.98f);
+        c[ImGuiCol_Border] = g(1.0f, 0.06f);
+        c[ImGuiCol_FrameBg] = g(0.16f);
+        c[ImGuiCol_FrameBgHovered] = g(0.21f);
+        c[ImGuiCol_FrameBgActive] = g(0.26f);
+        c[ImGuiCol_TitleBg] = g(0.08f);
+        c[ImGuiCol_TitleBgActive] = g(0.12f);
+        c[ImGuiCol_Button] = g(0.17f);
+        c[ImGuiCol_ButtonHovered] = g(0.26f);
+        c[ImGuiCol_ButtonActive] = g(0.34f);
+        c[ImGuiCol_Header] = g(1.0f, 0.08f);
+        c[ImGuiCol_HeaderHovered] = g(1.0f, 0.13f);
+        c[ImGuiCol_HeaderActive] = g(1.0f, 0.18f);
+        c[ImGuiCol_CheckMark] = g(0.95f);
+        c[ImGuiCol_SliderGrab] = g(0.80f);
+        c[ImGuiCol_SliderGrabActive] = g(1.0f);
+        c[ImGuiCol_Separator] = g(1.0f, 0.07f);
+        c[ImGuiCol_SeparatorHovered] = g(1.0f, 0.25f);
+        c[ImGuiCol_SeparatorActive] = g(1.0f, 0.45f);
+        c[ImGuiCol_Tab] = g(1.0f, 0.04f);
+        c[ImGuiCol_TabHovered] = g(1.0f, 0.14f);
+        c[ImGuiCol_TabSelected] = g(1.0f, 0.12f);
+        c[ImGuiCol_TabSelectedOverline] = g(0.95f);
+        c[ImGuiCol_ScrollbarBg] = g(0.0f, 0.0f);
+        c[ImGuiCol_ScrollbarGrab] = g(1.0f, 0.14f);
+        c[ImGuiCol_ScrollbarGrabHovered] = g(1.0f, 0.24f);
+        c[ImGuiCol_ResizeGrip] = g(1.0f, 0.08f);
+        c[ImGuiCol_TextSelectedBg] = g(1.0f, 0.20f);
+        c[ImGuiCol_NavHighlight] = g(1.0f, 0.5f);
+    }
+    ~EditorTheme() { ImGui::GetStyle() = saved; }
+};
 
 // Botão da barra de ferramentas: ícone desenhado em cima do texto.
 bool toolButton(const char* id, const char* label, float h, ImU32 tint, int icon) {
@@ -1251,9 +1315,17 @@ bool toolButton(const char* id, const char* label, float h, ImU32 tint, int icon
     ImVec2 p = ImGui::GetCursorScreenPos();
     bool clicked = ImGui::InvisibleButton("b", ImVec2(w, h));
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    if (ImGui::IsItemHovered()) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(255, 255, 255, 22), 4.0f);
+    const bool hov = ImGui::IsItemHovered();
+    if (hov) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(255, 255, 255, ImGui::IsItemActive() ? 34 : 20), 8.0f);
     const float s = h * 0.42f;
     ImVec2 c(p.x + w * 0.5f, p.y + h * 0.08f + s * 0.5f);
+    std::string iconId = id;
+    if (icon == 5) iconId = "parar";
+    if (unsigned tex = toolIcon(iconId)) {
+        float is = s * (hov ? 1.36f : 1.26f);
+        dl->AddImage((ImTextureID)(intptr_t)tex, ImVec2(c.x - is * 0.5f, c.y - is * 0.5f), ImVec2(c.x + is * 0.5f, c.y + is * 0.5f));
+        icon = -1;
+    }
     switch (icon) {
     case 0: // salvar (disquete)
         dl->AddRectFilled(ImVec2(c.x - s * 0.45f, c.y - s * 0.45f), ImVec2(c.x + s * 0.45f, c.y + s * 0.45f), tint, 2.0f);
@@ -1287,6 +1359,11 @@ bool toolButton(const char* id, const char* label, float h, ImU32 tint, int icon
         dl->AddLine(ImVec2(c.x, c.y + s * 0.1f), ImVec2(c.x - s * 0.3f, c.y + s * 0.5f), tint, 2.0f);
         dl->AddLine(ImVec2(c.x, c.y + s * 0.1f), ImVec2(c.x + s * 0.3f, c.y + s * 0.5f), tint, 2.0f);
         break;
+    case 8: // arma (pistola)
+        dl->AddRectFilled(ImVec2(c.x - s * 0.5f, c.y - s * 0.3f), ImVec2(c.x + s * 0.5f, c.y - s * 0.02f), tint, 2.0f);
+        dl->AddQuadFilled(ImVec2(c.x - s * 0.45f, c.y - s * 0.05f), ImVec2(c.x - s * 0.12f, c.y - s * 0.05f),
+                          ImVec2(c.x - s * 0.2f, c.y + s * 0.5f), ImVec2(c.x - s * 0.5f, c.y + s * 0.5f), tint);
+        break;
     case 4: // configurações (controles deslizantes)
         for (int i = 0; i < 3; ++i) {
             float y = c.y - s * 0.35f + i * s * 0.35f, k = (i == 1 ? 0.2f : -0.2f) * s;
@@ -1296,7 +1373,7 @@ bool toolButton(const char* id, const char* label, float h, ImU32 tint, int icon
         break;
     }
     ImVec2 ts = ImGui::CalcTextSize(label);
-    dl->AddText(ImVec2(p.x + (w - ts.x) * 0.5f, p.y + h - ts.y - 2.0f), IM_COL32(225, 225, 225, 255), label);
+    dl->AddText(ImVec2(p.x + (w - ts.x) * 0.5f, p.y + h - ts.y - 2.0f), hov ? IM_COL32(255, 255, 255, 255) : IM_COL32(190, 190, 192, 255), label);
     ImGui::PopID();
     return clicked;
 }
@@ -1367,6 +1444,11 @@ void FreeEditor::drawToolbar(Context& c, Result& res, float W, float h) {
     }
     ImGui::SameLine();
     if (toolButton("config", "Configurações", bh, IM_COL32(190, 190, 190, 255), 4)) res = Result::Settings;
+    ImGui::SameLine();
+    if (toolButton("arma", "Editar arma", bh, IM_COL32(210, 120, 90, 255), 8)) {
+        gunToEdit_ = 0;
+        res = Result::EditGun;
+    }
     ImGui::SameLine();
     if (paintMode_) { // botão aceso
         ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1866,6 +1948,8 @@ void FreeEditor::drawContent(Context& c, Result& res, const Rect& r) {
 
 FreeEditor::Result FreeEditor::drawUi(Context& c, const glm::mat4& vp, int, int) {
     Result res = Result::None;
+    g_uiRoot = root_;
+    EditorTheme theme;
     if (rebuildPending_) { rebuildPending_ = false; res = Result::Rebuild; }
     ImGuiIO& io = ImGui::GetIO();
     const float W = io.DisplaySize.x, H = io.DisplaySize.y;
@@ -2607,6 +2691,34 @@ void FreeEditor::drawBrush(Context& c, Result& res, const Rect& r) {
     } else { // ---- folhagem
         if (!assetsScanned_) scanAssets(c);
         std::string cur = foliageAsset_ >= 0 && foliageAsset_ < (int)assetList_.size() ? assetList_[foliageAsset_].name : "(escolha um modelo)";
+        {   // árvores prontas: de perto o modelo 3D, de longe a imagem de todos os ângulos
+            ImGui::TextDisabled("Adicionar árvores");
+            struct Tree { const char* label; const char* rel; float s0, s1, spacing, density; };
+            static const Tree trees[3] = {{"Árvore comum", "assets/arvore.glb", 1.2f, 1.7f, 5.0f, 0.06f},
+                                          {"Coqueiro A", "assets/casa_velha/coqueiro_a.glb", 7.5f, 9.5f, 4.0f, 0.06f},
+                                          {"Coqueiro B", "assets/casa_velha/coqueiro_b.glb", 7.5f, 9.5f, 4.0f, 0.06f}};
+            const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2) / 3;
+            for (int t = 0; t < 3; ++t) {
+                int idx = -1;
+                for (int i = 0; i < (int)assetList_.size(); ++i)
+                    if (assetList_[i].rel == trees[t].rel) { idx = i; break; }
+                if (t) ImGui::SameLine();
+                const bool sel = idx >= 0 && idx == foliageAsset_;
+                if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.85f, 0.85f, 1.0f)), ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.05f, 1.0f));
+                ImGui::BeginDisabled(idx < 0);
+                if (ImGui::Button(trees[t].label, ImVec2(bw, 34.0f))) {
+                    foliageAsset_ = idx;
+                    foliageScale_[0] = trees[t].s0;
+                    foliageScale_[1] = trees[t].s1;
+                    foliageSpacing_ = trees[t].spacing;
+                    foliageDensity_ = trees[t].density;
+                    status_ = std::string(trees[t].label) + ": segure o botão esquerdo no chão para plantar (Shift apaga)";
+                }
+                ImGui::EndDisabled();
+                if (sel) ImGui::PopStyleColor(2);
+            }
+            ImGui::Dummy(ImVec2(0, 4));
+        }
         ImGui::TextDisabled("Modelo (grama, árvores, pedras...)");
         ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::BeginCombo("##folha", cur.c_str())) {

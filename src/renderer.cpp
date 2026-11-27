@@ -219,7 +219,7 @@ GLuint makeNoiseTexture() {
 
 bool Renderer::init(const std::string& dir, int width, int height) {
     auto ld = [&](Shader& s, const char* vs, const char* fs) { return s.load(dir + "/" + vs, dir + "/" + fs); };
-    bool ok = ld(impostor_, "skinned.vert", "impostor.frag") && ld(dist_, "skinned.vert", "dist.frag") && ld(shadowMin_, "fullscreen.vert", "shadow_min.frag") && ld(skinned_, "skinned.vert", "character.frag") && ld(skinnedDepth_, "skinned.vert", "depth.frag") &&
+    bool ok = ld(impostor_, "skinned.vert", "impostor.frag") && ld(octoBake_, "skinned.vert", "octo_bake.frag") && ld(octoSh_, "octo.vert", "octo.frag") && ld(dist_, "skinned.vert", "dist.frag") && ld(shadowMin_, "fullscreen.vert", "shadow_min.frag") && ld(skinned_, "skinned.vert", "character.frag") && ld(skinnedDepth_, "skinned.vert", "depth.frag") &&
               ld(skinnedPre_, "skinned.vert", "prepass.frag") && ld(world_, "static.vert", "world.frag") &&
               ld(worldDepth_, "static.vert", "depth.frag") && ld(worldPre_, "static.vert", "prepass.frag") &&
               ld(sky_, "fullscreen.vert", "sky.frag") && ld(skyAtmo_, "fullscreen.vert", "sky_atmo.frag") &&
@@ -233,7 +233,7 @@ bool Renderer::init(const std::string& dir, int width, int height) {
     if (!ok) return false;
 
     // samplers da iluminação sempre nas mesmas unidades (tipos diferentes não podem dividir unidade)
-    for (Shader* sh : {&skinned_, &world_, &sky_, &volumetric_, &fogComp_, &grass_, &glass_}) {
+    for (Shader* sh : {&skinned_, &world_, &sky_, &volumetric_, &fogComp_, &grass_, &glass_, &octoSh_}) {
         sh->use();
         sh->set("uIrradiance", (int)kUnitIrradiance);
         sh->set("uEnvMap", (int)kUnitEnv);
@@ -442,6 +442,8 @@ void Renderer::resize(int width, int height) {
 }
 
 void Renderer::applySettings(const GraphicsSettings& gs) {
+    octoNear_ = gs.treeDetailDist;
+    octoFar_ = gs.treeDetailDist + 10.0f;
     bool targets = gs.msaa != gs_.msaa || gs.renderScale != gs_.renderScale;
     bool shadow = gs.shadowRes != shadowRes_ || gs.shadowCascades != shadowLayers_;
     bool env = gs.clouds != gs_.clouds || gs.cloudCoverage != gs_.cloudCoverage;
@@ -1069,18 +1071,36 @@ void Renderer::drawScene(Shader& worldSh, Shader& skinSh, const RenderScene& s, 
     // folhagem (recorte por alpha) no passo de cor: primeiro só a profundidade, depois a cor onde ela
     // bate, sem descarte -> cada pixel de folha passa pelo sombreamento caro uma vez só
     foliage_.clear();
+    octoDraw_.clear();
+    propFade_.assign(s.props.size(), 0.0f);
     for (const auto& [dist, idx] : propOrder_) {
         const RenderScene::Prop& p = s.props[idx];
+        // árvore longe: impostor; na faixa de troca os dois, em pontilhado complementar
+        if (octoOn_ && p.mesh->impostor && octo_.count(p.mesh)) {
+            float f = octoFar_ > octoNear_ ? glm::clamp((dist - octoNear_) / (octoFar_ - octoNear_), 0.0f, 1.0f)
+                                           : (dist >= octoNear_ ? 1.0f : 0.0f);
+            f = f * f * (3.0f - 2.0f * f);
+            if (pass == Pass::Shadow) f = f >= 0.5f ? 1.0f : 0.0f; // sombra: um ou outro
+            propFade_[idx] = f;
+            if (f > 0.0f) octoDraw_.push_back({idx, f});
+            if (f >= 1.0f) continue;
+        }
         if (color && p.mesh->hasAlphaCut) { foliage_.push_back(idx); continue; }
         // pintura do chão só no chão: modelos postos (casa, móveis) e folhagem ficam com a textura deles
         if (painted) skinSh.set("uPaintOn", p.groundPaint && !p.mesh->hasAlphaCut ? 1 : 0);
+        if (propFade_[idx] > 0.0f) skinSh.set("uFadeOut", propFade_[idx]);
         drawSkinned(skinSh, *p.mesh, p.model, identityBones_, color);
+        if (propFade_[idx] > 0.0f) skinSh.set("uFadeOut", 0.0f);
     }
     if (color && !foliage_.empty()) {
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
         skinnedDepth_.use();
         skinnedDepth_.set("uViewProj", vp);
-        for (int idx : foliage_) drawSkinned(skinnedDepth_, *s.props[idx].mesh, s.props[idx].model, identityBones_, false);
+        for (int idx : foliage_) {
+            skinnedDepth_.set("uFadeOut", propFade_[idx]);
+            drawSkinned(skinnedDepth_, *s.props[idx].mesh, s.props[idx].model, identityBones_, false);
+        }
+        skinnedDepth_.set("uFadeOut", 0.0f);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDepthFunc(GL_LEQUAL);
         glDepthMask(GL_FALSE);
@@ -1088,9 +1108,66 @@ void Renderer::drawScene(Shader& worldSh, Shader& skinSh, const RenderScene& s, 
         if (painted) skinSh.set("uPaintOn", 0);
         // o recorte continua valendo aqui: onde a folha é transparente o que está atrás é mais longe,
         // e o LEQUAL sozinho deixaria o retângulo inteiro aparecer
-        for (int idx : foliage_) drawSkinned(skinSh, *s.props[idx].mesh, s.props[idx].model, identityBones_, true);
+        for (int idx : foliage_) {
+            skinSh.set("uFadeOut", propFade_[idx]);
+            drawSkinned(skinSh, *s.props[idx].mesh, s.props[idx].model, identityBones_, true);
+        }
+        skinSh.set("uFadeOut", 0.0f);
         glDepthMask(GL_TRUE);
         glDepthFunc(GL_LESS);
+    }
+    if (!octoDraw_.empty()) { // impostores das árvores: um quadrado cada
+        if (!octoVao_) {
+            const float q[8] = {-1, -1, 1, -1, -1, 1, 1, 1};
+            glGenVertexArrays(1, &octoVao_);
+            glGenBuffers(1, &octoVbo_);
+            glBindVertexArray(octoVao_);
+            glBindBuffer(GL_ARRAY_BUFFER, octoVbo_);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(q), q, GL_STATIC_DRAW);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+        }
+        octoSh_.use();
+        octoSh_.set("uViewProj", vp);
+        octoSh_.set("uViewPos", s.camPos);
+        octoSh_.set("uSunDirO", sunDir_);
+        octoSh_.set("uOrtho", pass == Pass::Shadow ? 1 : 0);
+        octoSh_.set("uOctoN", kOctoN);
+        octoSh_.set("uPass", color ? 0 : pass == Pass::Prepass ? 1 : 2);
+        octoSh_.set("uOctoAlbedo", 0);
+        octoSh_.set("uOctoNormal", 1);
+        if (color) setLightingUniforms(octoSh_, s);
+        glBindVertexArray(octoVao_);
+        auto drawAll = [&]() {
+        for (const auto& [idx, f] : octoDraw_) {
+            const RenderScene::Prop& p = s.props[idx];
+            const Octo& o = octo_[p.mesh];
+            octoSh_.set("uModel", p.model);
+            octoSh_.set("uInvModel", glm::inverse(p.model));
+            octoSh_.set("uCenter", o.center);
+            octoSh_.set("uRadius", o.radius);
+            octoSh_.set("uFade", f);
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, o.normal);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, o.albedo);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
+        };
+        if (color) { // como a folhagem: primeiro só a profundidade, depois a luz uma vez por pixel
+            octoSh_.set("uPass", 2);
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            drawAll();
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            octoSh_.set("uPass", 0);
+            glDepthFunc(GL_LEQUAL);
+            glDepthMask(GL_FALSE);
+            drawAll();
+            glDepthMask(GL_TRUE);
+            glDepthFunc(GL_LESS);
+        } else drawAll();
+        glBindVertexArray(0);
+        skinSh.use();
     }
     if (color) skinSh.set("uPaintOn", 0); // personagens e armas não recebem a pintura do chão
     // mata ao fundo (impostors: árvores em planos recortados), entre o mapa e os morros; não faz sombra
@@ -1125,6 +1202,10 @@ void Renderer::drawScene(Shader& worldSh, Shader& skinSh, const RenderScene& s, 
     for (const Cloth* cl : s.cloths) {
         skinSh.set("uModel", glm::mat4(1.0f));
         skinSh.setMat4Array("uBones", identityBones_, BONE_COUNT);
+        skinSh.set("uBaseTex", 0);
+        skinSh.set("uAlphaCut", cl->alphaCut() ? 1 : 0);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, cl->texture());
         if (color) {
             skinSh.set("uBaseTex", 0);
             skinSh.set("uMRTex", 1);
@@ -1134,9 +1215,6 @@ void Renderer::drawScene(Shader& worldSh, Shader& skinSh, const RenderScene& s, 
             skinSh.set("uRoughness", 1.0f);
             skinSh.set("uEmissive", glm::vec3(0.0f));
             skinSh.set("uUseAO", 0);
-            skinSh.set("uAlphaCut", 0);
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, cl->texture());
             glActiveTexture(GL_TEXTURE1);
             glBindTexture(GL_TEXTURE_2D, ClothDefaults::mr());
             glActiveTexture(GL_TEXTURE2);
@@ -1146,6 +1224,7 @@ void Renderer::drawScene(Shader& worldSh, Shader& skinSh, const RenderScene& s, 
         }
         cl->draw();
     }
+    skinSh.set("uAlphaCut", 0);
     if (color) skinSh.set("uDebug", s.debugWeights ? 1 : 0);
     drawSkinned(skinSh, *s.character, s.characterModel, s.bones, color);
     if (color) skinSh.set("uDebug", 0);
@@ -1279,6 +1358,19 @@ void Renderer::render(const RenderScene& s, float dt, GLuint targetFbo) {
         GLuint atlas = !s.vistaAtlas.empty() ? stainTexture(s.vistaAtlas) : 0;
         if (!atlas && s.vistaTree) atlas = bakeImpostor(*s.vistaTree, aspect, height);
         trees_.build(55.0f, 122.0f, 21u, atlas, aspect);
+    }
+    {   // árvores: fotografa cada tipo uma vez (impostor octaédrico)
+        static bool envRead = false;
+        if (!envRead) {
+            envRead = true;
+            if (const char* e = getenv("GA_OCTO")) {
+                if (std::string(e) == "off") octoOn_ = false;
+                else std::sscanf(e, "%f %f", &octoNear_, &octoFar_);
+            }
+        }
+        if (octoOn_)
+            for (const RenderScene::Prop& p : s.props)
+                if (p.mesh && p.mesh->impostor && !octo_.count(p.mesh)) bakeOcto(*p.mesh, octo_[p.mesh]);
     }
     updateSun();
     updateEnvironment(s.time);
@@ -1674,4 +1766,128 @@ GLuint Renderer::bakeImpostor(const CharacterModel& m, float& aspect, float& hei
         stbi_write_png(dump, W, W, 4, px.data(), W * 4);
     }
     return tex;
+}
+
+// Impostor octaédrico: fotografa o modelo de kOctoN x kOctoN direções da meia esfera de cima
+// (câmera ortográfica na esfera do modelo), guardando cor e normal+profundidade num atlas cada.
+void Renderer::bakeOcto(const CharacterModel& m, Octo& o) {
+    const int S = kOctoRes, N = kOctoN, W = S * N;
+    const glm::vec3 lo = m.boundsMin, hi = m.boundsMax;
+    o.center = (lo + hi) * 0.5f;
+    o.radius = glm::length(hi - lo) * 0.5f;
+    const float R = o.radius;
+    auto mk = [&](GLenum fmt) {
+        GLuint t;
+        glGenTextures(1, &t);
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexImage2D(GL_TEXTURE_2D, 0, fmt, W, W, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        return t;
+    };
+    o.albedo = mk(GL_SRGB8_ALPHA8);
+    o.normal = mk(GL_RGBA8);
+    GLuint fbo, depth;
+    glGenRenderbuffers(1, &depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, W, W);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, o.albedo, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, o.normal, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+    const GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    glDrawBuffers(2, bufs);
+    const GLboolean srgbWas = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+    glEnable(GL_FRAMEBUFFER_SRGB);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    octoBake_.use();
+    octoBake_.set("uModel", glm::mat4(1.0f));
+    octoBake_.setMat4Array("uBones", identityBones_, BONE_COUNT);
+    identityLoaded_.erase(&octoBake_);
+    octoBake_.set("uBaseTex", 0);
+    octoBake_.set("uNormalTex", 1);
+    octoBake_.set("uCenter", o.center);
+    octoBake_.set("uRadius", R);
+    for (int j = 0; j < N; ++j)
+        for (int i = 0; i < N; ++i) {
+            const glm::vec2 a = glm::vec2(i, j) / float(N - 1) * 2.0f - 1.0f;
+            glm::vec3 D((a.x + a.y) * 0.5f, 0.0f, (a.y - a.x) * 0.5f);
+            D.y = 1.0f - std::fabs(D.x) - std::fabs(D.z);
+            D = glm::normalize(D);
+            const glm::vec3 up = std::fabs(D.y) > 0.999f ? glm::vec3(0, 0, -1) : glm::vec3(0, 1, 0);
+            glViewport(i * S, j * S, S, S);
+            const glm::mat4 view = glm::lookAt(o.center + D * R * 3.0f, o.center, up);
+            const glm::mat4 proj = glm::ortho(-R, R, -R, R, 0.01f, R * 6.0f);
+            octoBake_.set("uViewProj", proj * view);
+            octoBake_.set("uDir", D);
+            for (size_t k = 0; k < m.parts.size(); ++k) {
+                const CharacterModel::Material& mat = m.materials[m.parts[k].material];
+                octoBake_.set("uAlphaCut", mat.alphaCut ? 1 : 0);
+                glActiveTexture(GL_TEXTURE1);
+                glBindTexture(GL_TEXTURE_2D, mat.texNormal);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, mat.texBase);
+                m.drawPart(k);
+            }
+        }
+    if (!srgbWas) glDisable(GL_FRAMEBUFFER_SRGB);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteRenderbuffers(1, &depth);
+
+    // borda: espalha a cor/normal das folhas para os pixels vazios em volta (os mipmaps não
+    // escurecem nem clareiam o contorno); o alpha continua zero ali
+    std::vector<unsigned char> ca((size_t)W * W * 4), cn((size_t)W * W * 4);
+    glBindTexture(GL_TEXTURE_2D, o.albedo);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, ca.data());
+    glBindTexture(GL_TEXTURE_2D, o.normal);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, cn.data());
+    std::vector<unsigned char> filled((size_t)W * W);
+    for (size_t i = 0; i < filled.size(); ++i) filled[i] = ca[i * 4 + 3] > 0;
+    for (int it = 0; it < 8; ++it) {
+        std::vector<unsigned char> next = filled;
+        for (int y = 0; y < W; ++y)
+            for (int x = 0; x < W; ++x) {
+                const size_t i = (size_t)y * W + x;
+                if (filled[i]) continue;
+                int acc[8] = {0}, n = 0;
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int xx = x + dx, yy = y + dy;
+                        if ((dx | dy) == 0 || xx < 0 || yy < 0 || xx >= W || yy >= W) continue;
+                        const size_t k = (size_t)yy * W + xx;
+                        if (!filled[k]) continue;
+                        for (int c = 0; c < 3; ++c) { acc[c] += ca[k * 4 + c]; acc[4 + c] += cn[k * 4 + c]; }
+                        acc[7] += cn[k * 4 + 3];
+                        ++n;
+                    }
+                if (!n) continue;
+                for (int c = 0; c < 3; ++c) { ca[i * 4 + c] = acc[c] / n; cn[i * 4 + c] = acc[4 + c] / n; }
+                cn[i * 4 + 3] = acc[7] / n;
+                next[i] = 1;
+            }
+        filled.swap(next);
+    }
+    auto up = [&](GLuint t, GLenum fmt, const std::vector<unsigned char>& px) {
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexImage2D(GL_TEXTURE_2D, 0, fmt, W, W, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 4); // não mistura fotos vizinhas
+    };
+    up(o.albedo, GL_SRGB8_ALPHA8, ca);
+    up(o.normal, GL_RGBA8, cn);
+    std::printf("[arvore] impostor octaedrico: %dx%d fotos, raio %.1f m\n", N, N, R);
+    if (const char* dump = getenv("GA_OCTO_PNG")) {
+        stbi_write_png((std::string(dump) + "_cor.png").c_str(), W, W, 4, ca.data(), W * 4);
+        stbi_write_png((std::string(dump) + "_normal.png").c_str(), W, W, 4, cn.data(), W * 4);
+    }
 }

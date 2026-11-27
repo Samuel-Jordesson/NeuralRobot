@@ -81,6 +81,7 @@ public:
     std::vector<Material> materials;
     std::vector<Part> parts;
     std::vector<Chunk> chunks;
+    bool impostor = false;    // árvore: de longe vira impostor octaédrico (fotos de todos os ângulos)
     bool hasAlphaCut = false; // algum material com recorte (os passos de sombra/profundidade usam a textura)
 
     // Refaz os vãos (opt.cuts) a partir da malha guardada no load (keepSource), sem ler o arquivo.

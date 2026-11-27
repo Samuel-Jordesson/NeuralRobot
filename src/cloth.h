@@ -43,6 +43,14 @@ public:
     void draw() const;
     void release();
     GLuint texture() const { return tex_; }
+    bool alphaCut() const { return cut_; } // textura com furos (rasgos): recorta pelo alpha
+    // Pano preso a algo que se mexe (aba do casaco): a fileira de cima segue esses pontos (nx pontos).
+    // snap = põe o pano todo pendurado reto a partir deles (primeiro quadro, teletransporte).
+    void attach(const std::vector<glm::vec3>& top, bool snap);
+    int columns() const { return nx_; }
+    // Cápsulas que o pano não atravessa (pernas, quadril): ponta a, ponta b, raio.
+    struct Capsule { glm::vec3 a, b; float r; };
+    std::vector<Capsule> capsules;
     glm::vec3 boundsMin() const { return lo_; }
     glm::vec3 boundsMax() const { return hi_; }
 
@@ -57,6 +65,7 @@ private:
     GLuint vao_ = 0, vbo_ = 0, ebo_ = 0, tex_ = 0;
     GLsizei count_ = 0;
     float acc_ = 0.0f;
+    bool cut_ = false;
 };
 
 // Texturas brancas/neutras para os outros mapas do material (rugosidade, normal, emissão).

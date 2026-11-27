@@ -164,6 +164,21 @@ private:
     Mesh vista_; // fundo gerado (criado na primeira vez)
     TreeWall trees_; // mata ao fundo (impostors)
     Shader impostor_;
+    // impostor octaédrico das árvores do cenário: perto o modelo 3D, longe as fotos de todos os ângulos
+    struct Octo {
+        GLuint albedo = 0, normal = 0;
+        glm::vec3 center{0.0f};
+        float radius = 1.0f;
+    };
+    static constexpr int kOctoN = 12, kOctoRes = 160; // 12 x 12 fotos de 160 px
+    std::map<const CharacterModel*, Octo> octo_;
+    Shader octoBake_, octoSh_;
+    GLuint octoVao_ = 0, octoVbo_ = 0;
+    float octoNear_ = 32.0f, octoFar_ = 42.0f; // começa a virar impostor / já é só impostor (m)
+    bool octoOn_ = true;
+    std::vector<float> propFade_;                 // parte já impostor de cada objeto neste passo
+    std::vector<std::pair<int, float>> octoDraw_; // objetos desenhados como impostor neste passo
+    void bakeOcto(const CharacterModel& m, Octo& o);
     GLuint bakeImpostor(const CharacterModel& m, float& aspect, float& height);
     // sombra das luzes do editor: mapas em cubo (distância até a luz) para até 4 luzes
     static constexpr int kLightShadows = 4, kLightShadowRes = 512;

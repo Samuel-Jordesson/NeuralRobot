@@ -21,7 +21,9 @@ uniform float uMetallic;
 uniform float uRoughness;
 uniform int uDebug;
 
+uniform float uFadeOut; // árvore virando impostor: parte dos pixels que já é do impostor
 void main() {
+    if (uFadeOut > 0.0 && ign(gl_FragCoord.xy) < uFadeOut) discard;
     vec3 N = normalize(vNormal);
     if (!gl_FrontFacing) N = -N; // material double-sided
     vec3 geoN = N;

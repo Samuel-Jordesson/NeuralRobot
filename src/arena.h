@@ -42,6 +42,7 @@ struct Arena {
     std::vector<Door> extraDoors;   // outras portas do cenário (só a principal aparece no editor)
     std::vector<glm::vec3> spawns;  // onde os soldados começam
     std::vector<float> spawnYaw;
+    std::vector<glm::vec4> robots;  // robôs que patrulham (x, y, z, rumo em graus)
 
     static Arena build(World& w);
     bool inside(const glm::vec3& p) const {

@@ -223,6 +223,7 @@ std::string LevelLayout::serialize() const {
     if (cloths.empty()) o << "nocloths\n";
     for (size_t i = 0; i < spawns.size(); ++i)
         o << "spawn " << spawns[i].x << " " << spawns[i].y << " " << spawns[i].z << " " << glm::degrees(spawnYaw[i]) << "\n";
+    for (const glm::vec4& r : robots) o << "robo " << r.x << " " << r.y << " " << r.z << " " << r.w << "\n";
     if (paintOn) {
         o << "paint " << paintOrigin.x << " " << paintOrigin.y << " " << paintSize << " " << paintRes << "\n";
         for (const PaintLayer& l : paintLayers)
@@ -353,6 +354,10 @@ bool LevelLayout::parse(const std::string& text) {
             l >> p.x >> p.y >> p.z >> y;
             spawns.push_back(p);
             spawnYaw.push_back(glm::radians(y));
+        } else if (k == "robo") {
+            glm::vec4 r(0.0f);
+            l >> r.x >> r.y >> r.z >> r.w;
+            robots.push_back(r);
         } else if (k == "paint") {
             paintOn = true;
             paintLayers.clear();
@@ -451,6 +456,7 @@ Arena buildTestScene(World& w, LevelLayout& L, std::vector<Table>& tables) {
     a.door.height = L.doorHeight;
     a.spawns = L.spawns;
     a.spawnYaw = L.spawnYaw;
+    a.robots = L.robots;
     // caixas movidas no editor (paredes, blocos, caixotes)
     for (auto& [i, b] : L.boxes)
         if (i >= 0 && i < (int)w.boxes.size()) { w.boxes[i].min = b.first; w.boxes[i].max = b.second; }
@@ -623,6 +629,7 @@ Arena OfficialLevel::build(World& w, std::vector<RenderScene::Prop>& props, cons
     a.max = glm::vec3(3.0f, 0.0f, -11.8f);
     a.spawns = L.spawns;
     a.spawnYaw = L.spawnYaw;
+    a.robots = L.robots;
     return a;
 }
 
@@ -643,6 +650,7 @@ AssetLibrary::Entry* AssetLibrary::get(const std::string& rel) {
         }
         e->ok = e->model.load(root + "/" + file, nullptr, o);
         if (!e->ok) std::fprintf(stderr, "[asset] falha ao abrir %s\n", rel.c_str());
+        e->model.impostor = file.find("arvore") != std::string::npos || file.find("coqueiro") != std::string::npos;
         it = cache_.emplace(rel, std::move(e)).first;
     }
     return it->second->ok ? it->second.get() : nullptr;

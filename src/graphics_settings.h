@@ -36,6 +36,7 @@ struct GraphicsSettings {
     float dayCycleSpeed = 1.0f; // horas do jogo por minuto real
     float sunAzimuth = 25.0f;   // graus, gira o caminho do sol
     float fogDensity = 0.4f;
+    float treeDetailDist = 32.0f; // árvores: até aqui o modelo 3D; depois vira a imagem (impostor)
     bool clouds = true;
     // vento (tecidos e o que mais balança): liga, força (m/s), direção (graus, 0 = para +Z) e rajadas (0..1)
     bool wind = false;

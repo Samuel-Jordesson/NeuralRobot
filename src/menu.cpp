@@ -385,29 +385,39 @@ Action drawGameMenu(GraphicsSettings& gs, bool& changed) {
     return action;
 }
 
-Action drawPauseMenu(GraphicsSettings& gs, bool& changed) {
+Action drawPauseMenu(GraphicsSettings& gs, bool& changed, bool asWindow) {
     Action action = Action::None;
     ImGuiIO& io = ImGui::GetIO();
     const float W = io.DisplaySize.x, H = io.DisplaySize.y;
 
-    // escurece a cena de leve (mais à esquerda, onde fica o painel) para ver as mudanças ao vivo
-    ImDrawList* bg = ImGui::GetBackgroundDrawList();
-    bg->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(W, H), IM_COL32(0, 0, 0, 150), IM_COL32(0, 0, 0, 20),
-                                IM_COL32(0, 0, 0, 20), IM_COL32(0, 0, 0, 150));
+    if (asWindow) {
+        float ww = std::min(W * 0.9f, 560.0f * g_scale), wh = std::min(H * 0.85f, 720.0f * g_scale);
+        ImGui::SetNextWindowPos(ImVec2(W * 0.5f, H * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(ImVec2(ww, wh), ImGuiCond_Appearing);
+        bool open = true;
+        ImGui::Begin("Configurações##edcfg", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
+        if (!open) action = Action::Resume;
+    } else {
+        // escurece a cena de leve (mais à esquerda, onde fica o painel) para ver as mudanças ao vivo
+        ImDrawList* bg = ImGui::GetBackgroundDrawList();
+        bg->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(W, H), IM_COL32(0, 0, 0, 150), IM_COL32(0, 0, 0, 20),
+                                    IM_COL32(0, 0, 0, 20), IM_COL32(0, 0, 0, 150));
 
-    float panelW = std::min(W * 0.92f, 600.0f * g_scale);
-    ImGui::SetNextWindowPos(ImVec2(0, 0));
-    ImGui::SetNextWindowSize(ImVec2(panelW, H));
-    ImGui::Begin("##pause", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+        float panelW = std::min(W * 0.92f, 600.0f * g_scale);
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(ImVec2(panelW, H));
+        ImGui::Begin("##pause", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
 
-    ImGui::PushFont(g_title);
-    ImGui::TextUnformatted("PAUSADO");
-    ImGui::PopFont();
-    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
-    ImGui::TextUnformatted("Esc volta ao jogo. As mudanças aparecem na hora.");
-    ImGui::PopStyleColor();
-    ImGui::Dummy(ImVec2(0, 4 * g_scale));
+        ImGui::PushFont(g_title);
+        ImGui::TextUnformatted("PAUSADO");
+        ImGui::PopFont();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
+        ImGui::TextUnformatted("Esc volta ao jogo. As mudanças aparecem na hora.");
+        ImGui::PopStyleColor();
+        ImGui::Dummy(ImVec2(0, 4 * g_scale));
 
+    }
+    if (!asWindow) {
     float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.85f));
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.05f, 0.04f, 1.0f));
@@ -436,6 +446,7 @@ Action drawPauseMenu(GraphicsSettings& gs, bool& changed) {
         }
     }
 #endif
+    }
     ImGui::Dummy(ImVec2(0, 4 * g_scale));
 
     bool quality = false; // mexeu em algo de qualidade -> preset vira "Personalizado"
@@ -495,6 +506,10 @@ Action drawPauseMenu(GraphicsSettings& gs, bool& changed) {
             quality |= sliderF("Distância", "##shdist", &gs.shadowDistance, 30.0f, 200.0f, "%.0f m");
             any |= sliderF("Suavidade", "##soft", &gs.shadowSoftness, 0.2f, 3.0f, "%.1f",
                            "Tamanho da penumbra (borda macia da sombra)");
+
+            section("Árvores");
+            quality |= sliderF("Distância do 3D", "##treedist", &gs.treeDetailDist, 5.0f, 150.0f, "%.0f m",
+                               "Até essa distância a árvore é o modelo 3D; mais longe vira a imagem de todos os ângulos (bem mais leve). A troca é suave em 10 m");
 
             section("Iluminação");
             quality |= checkbox("Oclusão de ambiente (SSAO)", "##ssao", &gs.ssao,
