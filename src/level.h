@@ -97,6 +97,7 @@ struct LevelLayout {
     std::vector<glm::vec3> spawns;                            // inimigos
     std::vector<float> spawnYaw;
     std::vector<glm::vec4> robots; // robôs que patrulham: x, y, z, rumo (graus)
+    std::vector<std::pair<glm::vec4, int>> mannequins; // boneco parado com roupa: x, y, z, rumo (graus); 0 casaco, 1 chapéu
     std::map<int, std::pair<glm::vec3, float>> guns;          // arma i posta no chão pelo editor (posição, giro)
     // pintura do chão e relevo (editor): os pesos e as alturas ficam em levels/<cenário>_pintura.png
     // e levels/<cenário>_relevo.bin

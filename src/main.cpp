@@ -373,6 +373,32 @@ int main(int argc, char** argv) {
     RobotCrew robots;
     Coat coat;
     coat.load(root, skeleton);
+    // manequins (boneco parado vestindo casaco/chapéu): com E a peça passa para o jogador e volta
+    bool wearCoat = true, wearHat = true;
+    glm::mat4 manSkin[BONE_COUNT];
+    {
+        Animator ma(skeleton);
+        ma.forceClip("idle", 0.0f, 0.0f);
+        glm::mat4 g[BONE_COUNT];
+        computeGlobals(skeleton, ma.pose(), g);
+        computeSkinMatrices(skeleton, g, manSkin);
+    }
+    auto manModel = [](const glm::vec4& m) {
+        return glm::translate(glm::mat4(1.0f), glm::vec3(m)) * glm::rotate(glm::mat4(1.0f), glm::radians(m.w), glm::vec3(0, 1, 0));
+    };
+    // põe os manequins na cena; a roupa que o jogador não está usando fica neles
+    auto dressMannequins = [&](RenderScene& sc, float dt, const World& w) {
+        for (const auto& [m, kind] : arena.mannequins) {
+            glm::mat4 mm = manModel(m);
+            RenderScene::Actor a{&character, mm, manSkin};
+            if (kind == 0 && !wearCoat) {
+                coat.update(skeleton, mm, manSkin, w, Wind(), dt, (float)glfwGetTime());
+                coat.addCoat(sc, mm, manSkin, a.hide);
+            }
+            if (kind == 1 && !wearHat) coat.addHat(sc, mm, manSkin);
+            sc.actors.push_back(a);
+        }
+    };
     Squad squad;
     Weapon enemyFx; // tiros dos soldados
     CharacterBody body;
@@ -384,6 +410,10 @@ int main(int argc, char** argv) {
     MocapClip coverStand[2], coverLow[2];
     loadMixamoClip(root + "/animation-teste/Left Cover Sneak.fbx", skeleton, coverStand[0]);
     loadMixamoClip(root + "/animation-teste/Right Cover Sneak.fbx", skeleton, coverStand[1]);
+    // agachar (Ctrl): parado e andando abaixado
+    MocapClip crouchIdle, crouchWalk;
+    loadMixamoClip(root + "/animation-teste/abaixando/Crouch Idle.fbx", skeleton, crouchIdle);
+    loadMixamoClip(root + "/animation-teste/abaixando/Crouched Walking.fbx", skeleton, crouchWalk);
     loadMixamoClip(root + "/animation-teste/Crouched Sneaking Left.fbx", skeleton, coverLow[0]);
     loadMixamoClip(root + "/animation-teste/Crouched Sneaking Right.fbx", skeleton, coverLow[1]);
     // parkour: pulo correndo (Running Jump) e salto por cima de obstáculos (Jumping)
@@ -567,6 +597,9 @@ int main(int argc, char** argv) {
             loadout.items.push_back(it);
         }
         squad.init(&soldierAssets, defs[1], arena.spawns, arena.spawnYaw);
+        wearCoat = wearHat = true; // sem manequim no cenário, o jogador já usa
+        for (const auto& mk : arena.mannequins) (mk.second == 0 ? wearCoat : wearHat) = false;
+        coat.resetSim();
         robots.init(robotOk ? &robotAssets : nullptr, arena.robots);
         handling = GunHandling();
         weapon = Weapon();
@@ -780,6 +813,9 @@ int main(int argc, char** argv) {
                 if (k == "low" || k == "stand") {
                     const MocapClip& c = (k == "low" ? coverLow : coverStand)[args.coverClipSide & 1];
                     if (c.valid()) p = c.sample(args.coverClipPhase);
+                } else if (k == "agachado" || k == "agachadoanda") { // agachar (fase 0..1)
+                    const MocapClip& c = k == "agachado" ? crouchIdle : crouchWalk;
+                    if (c.valid()) p = c.sample(args.coverClipPhase);
                 } else if (k == "luta") { // golpe (fase 0..1)
                     if (punchClip.valid()) p = punchClip.frames[(size_t)(std::clamp(args.coverClipPhase, 0.0f, 1.0f) * (punchClip.frames.size() - 1))];
                 } else if (k == "runjump" || k == "vault") { // parkour (fase 0..1)
@@ -854,6 +890,7 @@ int main(int argc, char** argv) {
             for (int f = 0; f < 150; ++f) squad.update(world, {args.pos, glm::vec3(0.0f), false}, enemyFx, 1.0f / 60.0f);
         }
         scene.actors.clear();
+        scene.characterHide = 0;
         scene.panels.clear();
         squad.addToScene(scene, gunMeshes[1]);
         robots.addToScene(scene);
@@ -872,9 +909,11 @@ int main(int argc, char** argv) {
                     computeSkinMatrices(skeleton, globals, skin);
                     m = glm::translate(glm::mat4(1.0f), fwd * (spd * (f - 149) / 60.0f)) * model;
                 }
-                coat.update(skeleton, m, skin, world, Wind(), 1.0f / 60.0f, f / 60.0f);
+                if (wearCoat) coat.update(skeleton, m, skin, world, Wind(), 1.0f / 60.0f, f / 60.0f);
             }
-            coat.addToScene(scene, model, skin);
+            if (wearCoat) coat.addCoat(scene, model, skin, scene.characterHide);
+            if (wearHat) coat.addHat(scene, model, skin);
+            dressMannequins(scene, 1.0f / 60.0f, world);
         }
         arena.door.addPanels(scene.panels);
         for (const Door& d : arena.extraDoors) d.addPanels(scene.panels);
@@ -1103,6 +1142,76 @@ int main(int argc, char** argv) {
     CoverFace coverF;
     float coverCrouch = 0.0f, coverPeek = 0.0f, peekSide = 1.0f, peekEdge = 0.0f;
     float coverAnimW = 0.0f, coverPhase = 0.0f; // peso e fase do clipe de cobertura
+    struct GunSway { glm::vec3 q{0.0f}, qPrev{0.0f}, pivot{0.0f}, prevPivot{0.0f}; bool init = false, on = false; };
+    std::vector<GunSway> gunSway; // balanço das armas guardadas no corpo
+    // Armas guardadas no corpo (Editar arma > Nas costas/Na cintura > Balanço): pendurada pelo ponto de fixação,
+    // o centro da arma é uma partícula livre no mundo (Verlet). Quando o corpo se mexe o ponto vai junto e o
+    // centro fica para trás pela inércia; uma mola leva de volta para o lugar (encostada nas costas) e a arma não
+    // entra no corpo. A arma gira em volta do ponto para apontar para onde o centro está.
+    auto applySway = [&](std::vector<glm::mat4>& mats, float dt, const glm::mat4& charModel) {
+        if (gunSway.size() != loadout.items.size()) gunSway.assign(loadout.items.size(), GunSway());
+        const glm::vec3 fwd = glm::normalize(glm::vec3(charModel[2].x, 0.0f, charModel[2].z)); // frente do personagem
+        for (size_t i = 0; i < loadout.items.size() && i < mats.size(); ++i) {
+            GunSway& g = gunSway[i];
+            const GunItem& it = loadout.items[i];
+            if (it.place != GunPlace::Body || dt <= 0.0f) { g = GunSway(); continue; }
+            const GunDef& gd = *it.def;
+            const GunSwayCfg& c = gunTuning(gd).sway[std::clamp(it.slot, 0, kSlotCount - 1)];
+            const glm::mat4 M = mats[i];
+            const glm::vec3 muz = glm::vec3(M * glm::vec4(gd.muzzle, 1.0f));
+            const glm::vec3 grip = glm::vec3(M * glm::vec4(gd.grip, 1.0f));
+            const glm::vec3 stock = glm::vec3(M * glm::vec4(gd.grip - (gd.muzzle - gd.grip) * 0.45f, 1.0f));
+            glm::vec3 pivot = c.pivot == 1 ? grip : c.pivot == 2 ? muz : c.pivot == 3 ? stock : (muz.y > stock.y ? muz : stock);
+            pivot += glm::normalize(muz - grip) * (c.along * 0.01f);
+            g.pivot = pivot;
+            g.on = c.on;
+            // centro da arma (massa) e onde ele fica parado
+            const glm::vec3 rest = (muz + stock) * 0.5f;
+            float L = glm::length(rest - pivot);
+            if (!c.on || L < 0.03f) { g.init = false; continue; }
+            const float h = std::min(dt, 1.0f / 30.0f);
+            if (!g.init || glm::length(pivot - g.prevPivot) > 1.0f) { g.q = g.qPrev = rest; g.prevPivot = pivot; g.init = true; }
+            // 'presa' (solta < 1): parte do movimento do corpo arrasta a massa junto
+            const glm::vec3 carry = (pivot - g.prevPivot) * (1.0f - c.force);
+            g.q += carry;
+            g.qPrev += carry;
+            g.prevPivot = pivot;
+            const int steps = 4;
+            const float hs = h / steps;
+            for (int k = 0; k < steps; ++k) {
+                glm::vec3 vel = (g.q - g.qPrev) / hs;
+                glm::vec3 acc = (rest - g.q) * c.stiff - vel * c.damp;
+                glm::vec3 nq = g.q + (g.q - g.qPrev) + acc * hs * hs;
+                g.qPrev = g.q;
+                g.q = nq;
+                // corda: distância fixa do ponto
+                glm::vec3 d = g.q - pivot;
+                float dl = glm::length(d);
+                if (dl > 1e-5f) g.q = pivot + d / dl * L;
+                // não entra no corpo: não passa da posição de descanso na direção da frente do personagem
+                float into = glm::dot(g.q - rest, fwd);
+                if (into > 0.0f) { g.q -= fwd * into; g.qPrev -= fwd * into * 0.5f; }
+            }
+            glm::vec3 a0 = glm::normalize(rest - pivot), a1 = glm::normalize(g.q - pivot);
+            float ang = std::acos(std::clamp(glm::dot(a0, a1), -1.0f, 1.0f));
+            const float maxA = glm::radians(c.maxDeg);
+            if (ang > maxA) { // limite: puxa a massa para dentro do ângulo
+                glm::vec3 ax = glm::normalize(glm::cross(a0, a1));
+                a1 = glm::angleAxis(maxA, ax) * a0;
+                g.q = pivot + a1 * L;
+                ang = maxA;
+            }
+            if (ang > 1e-4f) {
+                glm::vec3 ax = glm::cross(a0, a1);
+                if (glm::length(ax) > 1e-6f)
+                    mats[i] = glm::translate(glm::mat4(1.0f), pivot) * glm::rotate(glm::mat4(1.0f), ang, glm::normalize(ax)) *
+                              glm::translate(glm::mat4(1.0f), -pivot) * M;
+            }
+        }
+    };
+    bool crouched = false, ctrlWas = false;      // agachado (Ctrl liga/desliga)
+    float crouchW = 0.0f, crouchMoveW = 0.0f, crouchIdlePh = 0.0f, crouchWalkPh = 0.0f;
+    float crouchT = 0.0f; // transição procedural: 0 = em pé ... 1 = agachado (linear; o peso usa uma curva suave)
     int coverSide = 0;                           // lado pedido: 0 = indo para a esquerda, 1 = direita
     float coverSideW = 0.0f;                     // mistura entre os clipes (0 = esquerda, 1 = direita), suave
     Door::Touch doorTouch;
@@ -1478,6 +1587,17 @@ int main(int argc, char** argv) {
             handling.startPickUp(i); // anda até a arma e pega com a mão
         };
         int pick = idle ? loadout.pickable(body.pos) : -1;
+        int wearNear = -1; // manequim perto (E troca a roupa)
+        if (pick < 0)
+            for (size_t i = 0; i < arena.mannequins.size(); ++i) {
+                glm::vec3 d = glm::vec3(arena.mannequins[i].first) - body.pos;
+                if (d.x * d.x + d.z * d.z < 1.6f * 1.6f) wearNear = (int)i;
+            }
+        if (eKey && !eWas && wearNear >= 0) {
+            if (arena.mannequins[wearNear].second == 0) wearCoat = !wearCoat;
+            else wearHat = !wearHat;
+            coat.resetSim();
+        }
         if (eKey && !eWas && pick >= 0) {
             if (loadout.hand >= 0) { stowHand(); next = Next::PickUp; nextItem = pick; }
             else startPick(pick);
@@ -1536,6 +1656,13 @@ int main(int argc, char** argv) {
         bool run = !aiming && (key(GLFW_KEY_LEFT_SHIFT) > 0 || key(GLFW_KEY_RIGHT_SHIFT) > 0);
         float wishSpeed = run ? animator.runSpeed() : animator.walkSpeed();
         bool jump = key(GLFW_KEY_SPACE) > 0;
+        {   // Ctrl: abaixa / levanta; correr ou pular levanta
+            bool ctrl = key(GLFW_KEY_LEFT_CONTROL) > 0 || key(GLFW_KEY_RIGHT_CONTROL) > 0;
+            if (ctrl && !ctrlWas && body.grounded) crouched = !crouched;
+            ctrlWas = ctrl;
+            if (run || jump) crouched = false;
+            if (crouched && crouchWalk.valid()) wishSpeed = crouchWalk.naturalSpeed();
+        }
         float standDist = 0.0f;
         if (getenv("GA_COMBORUN")) { move = camF; run = getenv("GA_COMBORUN")[0] == '2'; wishSpeed = run ? animator.runSpeed() : animator.walkSpeed(); } // depuração: anda/corre sozinho
         comboMoving = comboStage > 0 && glm::length(move) > 0.1f; // socando em movimento: as pernas seguem
@@ -1955,6 +2082,24 @@ int main(int argc, char** argv) {
         glm::mat4 charModel = glm::translate(glm::mat4(1.0f), visualPos) *
                               glm::rotate(glm::mat4(1.0f), charYaw, glm::vec3(0, 1, 0));
         Pose& pose = animator.pose();
+        // agachado: Crouch Idle parado, Crouched Walking andando (misturados pela velocidade)
+        const float spd = glm::length(glm::vec2(body.vel.x, body.vel.z));
+        // abaixar/levantar: transição procedural de ~0,4 s com curva suave (começa e termina devagar)
+        crouchT = std::clamp(crouchT + (crouched && !coverOn ? dt : -dt) / 0.4f, 0.0f, 1.0f);
+        crouchW = crouchT * crouchT * (3.0f - 2.0f * crouchT);
+        if (crouchW > 0.001f && crouchIdle.valid() && crouchWalk.valid()) {
+            crouchMoveW = approach(crouchMoveW, glm::clamp(spd / std::max(0.1f, crouchWalk.naturalSpeed()), 0.0f, 1.0f), 8.0f, dt);
+            crouchIdlePh = std::fmod(crouchIdlePh + dt / std::max(0.1f, crouchIdle.duration), 1.0f);
+            crouchWalkPh = std::fmod(crouchWalkPh + spd / std::max(0.05f, crouchWalk.cycleLength) * dt, 1.0f);
+            Pose cp = blendPose(crouchIdle.sample(crouchIdlePh), crouchWalk.sample(crouchWalkPh), crouchMoveW);
+            pose = blendPose(pose, cp, crouchW);
+        }
+        if (crouchT > 0.0f && crouchT < 1.0f) { // no meio do movimento o tronco inclina para a frente (equilíbrio)
+            const float mid = std::sin(crouchT * (float)M_PI);
+            pose.rot[SPINE] = pose.rot[SPINE] * glm::angleAxis(0.22f * mid, glm::vec3(1, 0, 0));
+            pose.rot[CHEST] = pose.rot[CHEST] * glm::angleAxis(0.10f * mid, glm::vec3(1, 0, 0));
+            pose.rot[NECK] = pose.rot[NECK] * glm::angleAxis(-0.20f * mid, glm::vec3(1, 0, 0)); // olhar fica à frente
+        }
         // na cobertura: clipe de andar de lado de costas para a parede (agachado na baixa);
         // parado segura a pose; mirando volta para a pose normal de mira
         coverAnimW = approach(coverAnimW, (coverOn || coverTrans > 0) && !aiming ? 1.0f : 0.0f, 8.0f, dt);
@@ -2080,7 +2225,7 @@ int main(int argc, char** argv) {
         }
 
         // --- câmera, mira e pose de tiro
-        cam.update(world, visualPos - glm::vec3(0.0f, coverCrouch * 0.6f, 0.0f), dt);
+        cam.update(world, visualPos - glm::vec3(0.0f, coverCrouch * 0.6f + crouchW * 0.45f, 0.0f), dt);
         glm::vec3 aimPoint = cam.aimPoint(world);
         {   // soldado na frente da mira: o ponto mirado é nele
             Squad::Hit h = squad.raycast(cam.pos, cam.forward, glm::length(aimPoint - cam.pos));
@@ -2190,6 +2335,7 @@ int main(int argc, char** argv) {
             scene.ripples = ripples;
         }
         fillGuns(charModel, gunMats);
+        applySway(gunMats, dt, charModel);
         if (transferT < 1.0f) {
             transferT = std::min(1.0f, transferT + dt / 0.12f);
             gunMats[transferItem] = blendRigid(transferFrom, gunMats[transferItem], glm::smoothstep(0.0f, 1.0f, transferT));
@@ -2205,6 +2351,7 @@ int main(int argc, char** argv) {
             glm::vec3 ahead = glm::vec3(charModel * glm::vec4(0.0f, 1.5f, 12.0f, 1.0f));
             poseArms(pp, charModel, ahead, ed.mode == 0 ? 1.0f : 0.0f, 0.0f);
             fillGuns(charModel, gunMats);
+            applySway(gunMats, realDt, charModel); // prévia do balanço no editor
             transferT = 1.0f;
         } else {
             lastGuns = gunMats;
@@ -2239,7 +2386,7 @@ int main(int argc, char** argv) {
             for (Door& d : arena.extraDoors) d.update(world, pushers, dt);
             assets.stepDynamics(world, scene.props, pushers, dt); // objetos com física
             robots.update(dt);
-            float hurt = squad.update(world, {visualPos, body.vel, playerAlive, 1.3f - coverCrouch * 0.95f}, enemyFx, dt);
+            float hurt = squad.update(world, {visualPos, body.vel, playerAlive, 1.3f - std::max(coverCrouch * 0.95f, crouchW * 0.45f)}, enemyFx, dt);
             enemyFx.update(world, dt);
 #if GA_EDITOR
             const bool immortal = gfx.immortal;
@@ -2297,8 +2444,9 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        promptAlpha = approach(promptAlpha, pick >= 0 ? 1.0f : 0.0f, 14.0f, dt);
+        promptAlpha = approach(promptAlpha, pick >= 0 || wearNear >= 0 ? 1.0f : 0.0f, 14.0f, dt);
         if (pick >= 0) promptPos = promptFor(pick);
+        else if (wearNear >= 0) promptPos = glm::vec3(arena.mannequins[wearNear].first) + glm::vec3(0.0f, 1.25f, 0.0f);
 
         // --- render
         glfwGetFramebufferSize(win, &fbw, &fbh);
@@ -2308,6 +2456,7 @@ int main(int argc, char** argv) {
             scene.characterPos = visualPos;
             sceneGuns(gunMats);
             scene.actors.clear();
+            scene.characterHide = 0;
             scene.panels.clear();
             squad.addToScene(scene, gunMeshes[1]);
         robots.addToScene(scene);
@@ -2361,6 +2510,7 @@ int main(int argc, char** argv) {
                 if (int g = animEdit.propGun(); g >= 0 && g < 3)
                     scene.guns.push_back({&gunMeshes[g], animEdit.propMatrix(animGlobals, *defs[g]) * defs[g]->meshFix});
                 scene.actors.clear();
+                scene.characterHide = 0;
                 scene.view = v;
                 scene.proj = p;
                 scene.camPos = eye;
@@ -2390,9 +2540,13 @@ int main(int argc, char** argv) {
                 cw.strength = gfx.windStrength;
                 cw.dir = glm::radians(gfx.windDir);
                 cw.gust = gfx.windGust;
-                coat.update(skeleton, scene.characterModel, scene.bones, world, cw,
-                            (freeEdit.active() || animEdit.active()) ? realDt : dt, (float)glfwGetTime());
-                coat.addToScene(scene, scene.characterModel, scene.bones);
+                const float cdt = (freeEdit.active() || animEdit.active()) ? realDt : dt;
+                if (wearCoat) {
+                    coat.update(skeleton, scene.characterModel, scene.bones, world, cw, cdt, (float)glfwGetTime());
+                    coat.addCoat(scene, scene.characterModel, scene.bones, scene.characterHide);
+                }
+                if (wearHat) coat.addHat(scene, scene.characterModel, scene.bones);
+                dressMannequins(scene, cdt, world);
             }
             // tecidos: gravidade, vento (Configurações) e quem encosta (no editor também, para ver o vento)
             if (!cloths.empty()) {
@@ -2550,6 +2704,18 @@ int main(int argc, char** argv) {
                 }
             } else if (editorOpen) {
                 menu::EditorAction ea = menu::drawGunEditor(ed, gunNames, gunIsRifle, 3, edPanel);
+                // ponto de fixação do balanço: círculo amarelo em cima da arma guardada
+                if (ed.mode == 2 && !gunSway.empty() && gunSway[0].on) {
+                    glm::vec4 cp = scene.proj * scene.view * glm::vec4(gunSway[0].pivot, 1.0f);
+                    if (cp.w > 0.01f) {
+                        ImGuiIO& io = ImGui::GetIO();
+                        ImVec2 sp((cp.x / cp.w * 0.5f + 0.5f) * io.DisplaySize.x, (0.5f - cp.y / cp.w * 0.5f) * io.DisplaySize.y);
+                        ImDrawList* dl = ImGui::GetForegroundDrawList();
+                        dl->AddCircleFilled(sp, 7.0f, IM_COL32(255, 200, 40, 230));
+                        dl->AddCircle(sp, 11.0f, IM_COL32(20, 20, 20, 220), 0, 2.0f);
+                        dl->AddText(ImVec2(sp.x + 14, sp.y - 8), IM_COL32(255, 220, 90, 255), "fixação");
+                    }
+                }
                 auto apply = [&]() {
                     bool ok = saveGunTuning(weaponsPath);
                     ed.dirty = !ok;

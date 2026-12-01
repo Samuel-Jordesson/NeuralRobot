@@ -47,6 +47,15 @@ public:
     // Pano preso a algo que se mexe (aba do casaco): a fileira de cima segue esses pontos (nx pontos).
     // snap = põe o pano todo pendurado reto a partir deles (primeiro quadro, teletransporte).
     void attach(const std::vector<glm::vec3>& top, bool snap);
+    // Pano feito de uma malha qualquer (saia do casaco). parts = partículas na pose do arquivo;
+    // follow = quanto cada uma volta ao alvo a cada passo (>= 0,99 presa); rv2p/uv/idx = malha de desenho
+    // (vértices de desenho apontam para partículas: costura de UV não abre).
+    void buildMesh(const std::vector<glm::vec3>& parts, const std::vector<float>& follow, const std::vector<int>& rv2p,
+                   const std::vector<glm::vec2>& uv, const std::vector<unsigned>& idx, const std::string& texture,
+                   const std::string& root);
+    // Alvo de cada partícula neste quadro (a malha posada pelos ossos). snap = põe todas nele.
+    void setTargets(const std::vector<glm::vec3>& t, bool snap);
+    size_t particles() const { return p_.size(); }
     int columns() const { return nx_; }
     // Cápsulas que o pano não atravessa (pernas, quadril): ponta a, ponta b, raio.
     struct Capsule { glm::vec3 a, b; float r; };
@@ -66,7 +75,13 @@ private:
     GLsizei count_ = 0;
     float acc_ = 0.0f;
     bool cut_ = false;
-};
+    bool mesh_ = false;
+    std::vector<float> follow_;
+    std::vector<int> rv2p_;
+    std::vector<glm::vec2> ruv_;
+    std::vector<unsigned> ridx_;
+    void makeBuffers(size_t nVerts, const std::vector<unsigned>& idx);
+    void loadTexture(const std::string& path, const std::string& root);};
 
 // Texturas brancas/neutras para os outros mapas do material (rugosidade, normal, emissão).
 struct ClothDefaults {

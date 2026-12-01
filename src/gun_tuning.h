@@ -13,10 +13,23 @@ struct GunOffset {
     bool isZero() const { return move == glm::vec3(0.0f) && turn == glm::vec3(0.0f); }
 };
 
+// Balanço (física) da arma guardada no corpo: pendurada pelo ponto de fixação (como por uma corda);
+// o centro da arma é uma massa solta que fica para trás quando o corpo se mexe e volta para o lugar.
+struct GunSwayCfg {
+    bool on = true;
+    int pivot = 0;          // ponto de fixação: 0 ponta de cima, 1 cabo, 2 ponta do cano, 3 fim da coronha
+    float along = 0.0f;     // cm: desloca o ponto ao longo do cano (+ para o cano)
+    float stiff = 22.0f;    // firmeza: quanto puxa de volta para encostar nas costas
+    float damp = 2.5f;      // amortecimento (para de balançar mais rápido)
+    float force = 1.0f;     // solta: 1 = sente todo o movimento do corpo, 0 = presa
+    float maxDeg = 35.0f;   // inclinação máxima
+};
+
 struct GunTuning {
     GunOffset aim;               // mirando
     GunOffset carry;             // segurando sem mirar
     GunOffset body[kSlotCount];  // guardada: 0 = cintura, 1 = costas baixo, 2 = costas alto
+    GunSwayCfg sway[kSlotCount]{{true, 1, 0.0f, 90.0f, 8.0f, 0.6f, 10.0f}, {}, {}}; // cintura: firme, pelo cabo
 };
 
 GunTuning& gunTuning(const GunDef& d);

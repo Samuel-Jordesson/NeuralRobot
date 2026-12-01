@@ -218,6 +218,7 @@ GLuint makeNoiseTexture() {
 } // namespace
 
 bool Renderer::init(const std::string& dir, int width, int height) {
+    shaderDir_ = dir;
     auto ld = [&](Shader& s, const char* vs, const char* fs) { return s.load(dir + "/" + vs, dir + "/" + fs); };
     bool ok = ld(impostor_, "skinned.vert", "impostor.frag") && ld(octoBake_, "skinned.vert", "octo_bake.frag") && ld(octoSh_, "octo.vert", "octo.frag") && ld(dist_, "skinned.vert", "dist.frag") && ld(shadowMin_, "fullscreen.vert", "shadow_min.frag") && ld(skinned_, "skinned.vert", "character.frag") && ld(skinnedDepth_, "skinned.vert", "depth.frag") &&
               ld(skinnedPre_, "skinned.vert", "prepass.frag") && ld(world_, "static.vert", "world.frag") &&
@@ -1226,9 +1227,15 @@ void Renderer::drawScene(Shader& worldSh, Shader& skinSh, const RenderScene& s, 
     }
     skinSh.set("uAlphaCut", 0);
     if (color) skinSh.set("uDebug", s.debugWeights ? 1 : 0);
+    skinSh.set("uHideMask", s.characterHide);
     drawSkinned(skinSh, *s.character, s.characterModel, s.bones, color);
+    skinSh.set("uHideMask", 0);
     if (color) skinSh.set("uDebug", 0);
-    for (const RenderScene::Actor& a : s.actors) drawSkinned(skinSh, *a.mesh, a.model, a.bones, color);
+    for (const RenderScene::Actor& a : s.actors) {
+        if (a.hide) skinSh.set("uHideMask", a.hide);
+        drawSkinned(skinSh, *a.mesh, a.model, a.bones, color);
+        if (a.hide) skinSh.set("uHideMask", 0);
+    }
     for (const RenderScene::Prop& g : s.guns) drawSkinned(skinSh, *g.mesh, g.model, identityBones_, color);
 }
 
@@ -1337,7 +1344,17 @@ void Renderer::drawHud(const RenderScene& s) {
             glm::vec2 ndc = glm::vec2(clip) / clip.w;
             float size = std::round(std::max(30.0f, h_ * 0.042f));
             glm::vec2 px((ndc.x * 0.5f + 0.5f) * w_, (0.5f - ndc.y * 0.5f) * h_);
-            hud_.set("uType", 1 + std::clamp(s.promptStyle, 0, 2)); // 1 E, 2 X do Xbox, 3 quadrado do PS
+            int type = 1 + std::clamp(s.promptStyle, 0, 2); // 1 E, 2 X do Xbox, 3 quadrado do PS
+            // tecla E: imagem textures/ui/botao_e.png (feita do BotaoE.svg)
+            if (type == 1) {
+                if (GLuint t = stainTexture(shaderDir_ + "/../textures/ui/botao_e.png")) {
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, t);
+                    hud_.set("uTex", 0);
+                    type = 4;
+                }
+            }
+            hud_.set("uType", type);
             hud_.set("uAlpha", s.promptAlpha);
             hud_.set("uRect", glm::vec4(std::round(px.x - size * 0.5f), std::round(px.y - size * 0.5f), size, size));
             glDrawArrays(GL_TRIANGLES, 0, 6);
@@ -1690,8 +1707,14 @@ void Renderer::renderLightShadows(const RenderScene& s) {
             const glm::mat4 vp = proj * glm::lookAt(l.pos, l.pos + kDir[f], kUp[f]);
             dist_.set("uViewProj", vp);
             cullVP_ = vp;
+            dist_.set("uHideMask", s.characterHide);
             drawSkinned(dist_, *s.character, s.characterModel, s.bones, false);
-            for (const RenderScene::Actor& a : s.actors) drawSkinned(dist_, *a.mesh, a.model, a.bones, false);
+            dist_.set("uHideMask", 0);
+            for (const RenderScene::Actor& a : s.actors) {
+                if (a.hide) dist_.set("uHideMask", a.hide);
+                drawSkinned(dist_, *a.mesh, a.model, a.bones, false);
+                if (a.hide) dist_.set("uHideMask", 0);
+            }
             for (const RenderScene::Prop& g : s.guns) drawSkinned(dist_, *g.mesh, g.model, identityBones_, false);
             for (const Cloth* cl : s.cloths) {
                 dist_.set("uModel", glm::mat4(1.0f));

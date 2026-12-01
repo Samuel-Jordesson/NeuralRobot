@@ -101,10 +101,23 @@ void Cloth::build(const ClothPlace& pl, const std::string& root) {
             if (i + 2 < nx_) add(k, k + 2, kb);
             if (j + 2 < ny_) add(k, k + 2 * nx_, kb);
         }
-    // textura
-    if (!pl.texture.empty()) {
+    loadTexture(pl.texture, root);
+    if (!tex_) tex_ = defaultFabric();
+    // malha
+    std::vector<unsigned> idx;
+    for (int j = 0; j + 1 < ny_; ++j)
+        for (int i = 0; i + 1 < nx_; ++i) {
+            unsigned a = j * nx_ + i, b = a + 1, c = a + nx_, d = c + 1;
+            idx.insert(idx.end(), {a, c, b, b, c, d});
+        }
+    makeBuffers((size_t)n, idx);
+    upload();
+}
+
+void Cloth::loadTexture(const std::string& path, const std::string& root) {
+    if (!path.empty()) {
         int w, h, c;
-        unsigned char* px = stbi_load((root + "/" + pl.texture).c_str(), &w, &h, &c, 4);
+        unsigned char* px = stbi_load((root + "/" + path).c_str(), &w, &h, &c, 4);
         if (px) {
             std::vector<unsigned char> v(px, px + (size_t)w * h * 4);
             stbi_image_free(px);
@@ -114,14 +127,9 @@ void Cloth::build(const ClothPlace& pl, const std::string& root) {
             tex_ = makeTex(v, w, h, true);
         }
     }
-    if (!tex_) tex_ = defaultFabric();
-    // malha
-    std::vector<unsigned> idx;
-    for (int j = 0; j + 1 < ny_; ++j)
-        for (int i = 0; i + 1 < nx_; ++i) {
-            unsigned a = j * nx_ + i, b = a + 1, c = a + nx_, d = c + 1;
-            idx.insert(idx.end(), {a, c, b, b, c, d});
-        }
+}
+
+void Cloth::makeBuffers(size_t nVerts, const std::vector<unsigned>& idx) {
     count_ = (GLsizei)idx.size();
     glGenVertexArrays(1, &vao_);
     glGenBuffers(1, &vbo_);
@@ -130,7 +138,7 @@ void Cloth::build(const ClothPlace& pl, const std::string& root) {
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, idx.size() * sizeof(unsigned), idx.data(), GL_STATIC_DRAW);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-    glBufferData(GL_ARRAY_BUFFER, (size_t)n * sizeof(Vertex), nullptr, GL_DYNAMIC_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, nVerts * sizeof(Vertex), nullptr, GL_DYNAMIC_DRAW);
     const GLsizei st = sizeof(Vertex);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, st, (void*)offsetof(Vertex, pos));
@@ -145,7 +153,46 @@ void Cloth::build(const ClothPlace& pl, const std::string& root) {
     glEnableVertexAttribArray(5);
     glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, st, (void*)offsetof(Vertex, weights));
     glBindVertexArray(0);
+}
+
+void Cloth::buildMesh(const std::vector<glm::vec3>& parts, const std::vector<float>& follow, const std::vector<int>& rv2p,
+                      const std::vector<glm::vec2>& uv, const std::vector<unsigned>& idx, const std::string& texture,
+                      const std::string& root) {
+    release();
+    mesh_ = true;
+    place_ = ClothPlace();
+    place_.damping = 0.04f;
+    const int n = (int)parts.size();
+    nx_ = n;
+    ny_ = 1;
+    p_ = prev_ = pin_ = parts;
+    follow_ = follow;
+    invMass_.assign(n, 1.0f);
+    for (int k = 0; k < n; ++k)
+        if (follow[k] >= 0.99f) invMass_[k] = 0.0f;
+    rv2p_ = rv2p;
+    ruv_ = uv;
+    ridx_ = idx;
+    // molas nas arestas dos triângulos (cada par de partículas uma vez)
+    std::vector<std::pair<int, int>> e;
+    for (size_t t = 0; t + 2 < idx.size(); t += 3)
+        for (int k = 0; k < 3; ++k) {
+            int a = rv2p[idx[t + k]], b = rv2p[idx[t + (k + 1) % 3]];
+            if (a != b) e.push_back({std::min(a, b), std::max(a, b)});
+        }
+    std::sort(e.begin(), e.end());
+    e.erase(std::unique(e.begin(), e.end()), e.end());
+    for (auto [a, b] : e) springs_.push_back({a, b, glm::length(p_[a] - p_[b]), 1.0f});
+    loadTexture(texture, root);
+    if (!tex_) tex_ = defaultFabric();
+    makeBuffers(rv2p.size(), idx);
     upload();
+}
+
+void Cloth::setTargets(const std::vector<glm::vec3>& t, bool snap) {
+    if (t.size() != p_.size()) return;
+    pin_ = t;
+    if (snap) p_ = prev_ = t;
 }
 
 void Cloth::step(float dt, const World& w, const std::vector<const CharacterBody*>& bodies,
@@ -166,7 +213,7 @@ void Cloth::step(float dt, const World& w, const std::vector<const CharacterBody
         t += h;
         // vento: só a parte que bate de frente no pano empurra (por triângulo), com rajadas
         std::vector<glm::vec3> force(p_.size(), glm::vec3(0.0f, -9.81f * massPt, 0.0f));
-        if (wind.on) { // sem vento ainda freia o pano no ar (aba do casaco voa para trás ao correr)
+        if (wind.on && !mesh_) { // sem vento ainda freia o pano no ar (aba do casaco voa para trás ao correr)
             const glm::vec3 wd(std::sin(wind.dir), 0.0f, std::cos(wind.dir));
             for (int j = 0; j + 1 < ny_; ++j)
                 for (int i = 0; i + 1 < nx_; ++i) {
@@ -207,6 +254,10 @@ void Cloth::step(float dt, const World& w, const std::vector<const CharacterBody
                 p_[s.a] += corr * wa;
                 p_[s.b] -= corr * wb;
             }
+        // malha: cada partícula volta um pouco para a forma do casaco (mais perto da cintura, mais forte)
+        if (mesh_)
+            for (size_t k = 0; k < p_.size(); ++k)
+                if (invMass_[k] > 0.0f) p_[k] += (pin_[k] - p_[k]) * follow_[k];
         // colisões: chão, caixas, corpos (cápsulas) e objetos com física (caixas que se mexem)
         const float th = 0.03f; // espessura do pano
         for (size_t k = 0; k < p_.size(); ++k) {
@@ -254,6 +305,33 @@ void Cloth::step(float dt, const World& w, const std::vector<const CharacterBody
 
 void Cloth::upload() {
     if (!vbo_) return;
+    if (mesh_) { // normais pelas faces, somadas em cada partícula
+        std::vector<glm::vec3> nrm(p_.size(), glm::vec3(0.0f));
+        for (size_t t = 0; t + 2 < ridx_.size(); t += 3) {
+            int a = rv2p_[ridx_[t]], b = rv2p_[ridx_[t + 1]], c = rv2p_[ridx_[t + 2]];
+            glm::vec3 fn = glm::cross(p_[b] - p_[a], p_[c] - p_[a]);
+            nrm[a] += fn; nrm[b] += fn; nrm[c] += fn;
+        }
+        lo_ = glm::vec3(1e9f);
+        hi_ = glm::vec3(-1e9f);
+        for (const glm::vec3& q : p_) { lo_ = glm::min(lo_, q); hi_ = glm::max(hi_, q); }
+        std::vector<Vertex> v(rv2p_.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            const int k = rv2p_[i];
+            glm::vec3 q = p_[k], n = glm::length(nrm[k]) > 1e-10f ? glm::normalize(nrm[k]) : glm::vec3(0, 1, 0);
+            glm::vec3 t = glm::normalize(glm::cross(n, std::fabs(n.y) < 0.9f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0)));
+            Vertex& o = v[i];
+            o.pos[0] = q.x; o.pos[1] = q.y; o.pos[2] = q.z;
+            o.nrm[0] = n.x; o.nrm[1] = n.y; o.nrm[2] = n.z;
+            o.uv[0] = ruv_[i].x; o.uv[1] = ruv_[i].y;
+            o.tan[0] = t.x; o.tan[1] = t.y; o.tan[2] = t.z; o.tan[3] = 1.0f;
+            o.bones[0] = o.bones[1] = o.bones[2] = o.bones[3] = 0;
+            o.weights[0] = 1.0f; o.weights[1] = o.weights[2] = o.weights[3] = 0.0f;
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, v.size() * sizeof(Vertex), v.data());
+        return;
+    }
     std::vector<Vertex> v(p_.size());
     lo_ = glm::vec3(1e9f);
     hi_ = glm::vec3(-1e9f);
@@ -311,4 +389,9 @@ void Cloth::release() {
     invMass_.clear();
     springs_.clear();
     acc_ = 0.0f;
+    mesh_ = false;
+    follow_.clear();
+    rv2p_.clear();
+    ruv_.clear();
+    ridx_.clear();
 }

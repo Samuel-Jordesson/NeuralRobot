@@ -10,6 +10,7 @@ const int MAX_BONES = 27;
 uniform mat4 uBones[MAX_BONES];
 uniform mat4 uModel;
 uniform mat4 uViewProj;
+uniform int uHideMask; // ossos cujas peças não são desenhadas (cobertas pela roupa)
 
 out vec3 vPos;
 out vec3 vNormal;
@@ -35,4 +36,6 @@ void main() {
     vDebug = boneColor(aBones.x) * aWeights.x + boneColor(aBones.y) * aWeights.y +
              boneColor(aBones.z) * aWeights.z + boneColor(aBones.w) * aWeights.w;
     gl_Position = uViewProj * wp;
+    if (uHideMask != 0 && aWeights.x > 0.5 && ((uHideMask >> int(aBones.x)) & 1) != 0)
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0); // fora da tela: o triângulo some
 }

@@ -17,6 +17,7 @@ struct RenderScene {
     const CharacterModel* character = nullptr;
     glm::mat4 characterModel{1.0f};
     const glm::mat4* bones = nullptr; // BONE_COUNT matrizes de skinning
+    int characterHide = 0;            // máscara de ossos do personagem que não aparecem (embaixo da roupa)
     glm::vec3 characterPos{0.0f};
     glm::mat4 view{1.0f}, proj{1.0f};
     glm::vec3 camPos{0.0f};
@@ -52,6 +53,7 @@ struct RenderScene {
         const CharacterModel* mesh;
         glm::mat4 model;
         const glm::mat4* bones; // BONE_COUNT matrizes de skinning
+        int hide = 0;           // máscara de ossos que não aparecem (embaixo da roupa)
     };
     std::vector<Actor> actors;
 
@@ -133,6 +135,7 @@ private:
     void drawGrass(const RenderScene& s);
     Shader grass_, glass_;
     GLuint stainTexture(const std::string& path); // carrega uma vez (0 se não abriu)
+    std::string shaderDir_; // pasta dos shaders (a raiz do jogo fica um nível acima)
     std::map<std::string, GLuint> stainTex_;
     Shader stain_;
     void updateRoof(const World& w);

@@ -733,6 +733,22 @@ EditorAction drawGunEditor(GunEditor& ed, const char* const* gunNames, const boo
     ImGui::TextWrapped("Ctrl + clique num controle para digitar o valor.");
     ImGui::PopStyleColor();
     if (ImGui::Button("Zerar este modo", ImVec2(-1, 32 * g_scale))) { o = GunOffset(); ch = true; }
+    if (ed.mode == 2) { // guardada: balanço com física
+        const int sl = rifle ? ed.slot : 0;
+        GunSwayCfg& sw = t.sway[sl];
+        section("Balanço (física)");
+        ch |= ImGui::Checkbox("Balançar com o movimento", &sw.on);
+        ImGui::BeginDisabled(!sw.on);
+        const char* pivots[] = {"Ponta de cima", "Cabo", "Ponta do cano", "Fim da coronha"};
+        ch |= combo("Ponto de fixação", "##swpivot", &sw.pivot, pivots, 4, "Onde a arma fica presa (círculo amarelo na arma); o resto balança");
+        ch |= sliderF("Deslocar ponto", "##swalong", &sw.along, -60.0f, 60.0f, "%.0f cm", "Move o ponto ao longo do cano");
+        ch |= sliderF("Firmeza", "##swk", &sw.stiff, 2.0f, 200.0f, "%.0f", "Quanto puxa a arma de volta para o lugar");
+        ch |= sliderF("Amortecimento", "##swc", &sw.damp, 0.0f, 20.0f, "%.1f", "Maior = para de balançar mais rápido");
+        ch |= sliderF("Solta", "##swg", &sw.force, 0.0f, 1.0f, "%.2f", "1 = sente todo o movimento do corpo; 0 = presa");
+        ch |= sliderF("Ângulo máximo", "##swmax", &sw.maxDeg, 1.0f, 90.0f, "%.0f°");
+        ImGui::EndDisabled();
+        if (ImGui::Button("Balanço padrão", ImVec2(-1, 32 * g_scale))) { sw = GunTuning().sway[sl]; ch = true; }
+    }
     if (ch) { ed.dirty = true; ed.status.clear(); }
 
     // rodapé: aplicar / desfazer / voltar / compilar

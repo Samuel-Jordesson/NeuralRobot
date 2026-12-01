@@ -5,6 +5,7 @@ out vec4 FragColor;
 uniform vec4 uRect;
 uniform int uType;
 uniform float uAlpha;
+uniform sampler2D uTex; // 4 = imagem pronta (tecla E do BotaoE.svg)
 
 float sdBox(vec2 p, vec2 b) {
     vec2 d = abs(p) - b;
@@ -18,6 +19,14 @@ void main() {
         float dotA = 1.0 - smoothstep(1.8, 2.8, r);
         float outline = 1.0 - smoothstep(2.8, 4.0, r);
         FragColor = vec4(vec3(dotA), max(dotA, outline * 0.55) * uAlpha);
+        return;
+    }
+    if (uType == 4) {
+        vec4 c = texture(uTex, vUV);
+        // fundo escuro suave dentro do círculo, para o ícone branco aparecer no céu claro
+        float disc = 1.0 - smoothstep(0.44, 0.47, length(vUV - 0.5));
+        vec3 col = mix(vec3(0.05), c.rgb, c.a);
+        FragColor = vec4(col, max(c.a, disc * 0.45) * uAlpha);
         return;
     }
     if (uType >= 2) { // botão redondo do controle

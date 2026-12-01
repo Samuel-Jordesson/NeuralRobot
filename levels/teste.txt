@@ -11,4 +11,6 @@ spawn 0 0 45.5 180
 spawn -10.5 0 35 141.499
 spawn 10.5 0 37 -145.364
 robo -5 0 15 90
+manequim -2 0 -14.5 0 0
+manequim 2 0 -14.5 0 1
 start 0 0 0 0
