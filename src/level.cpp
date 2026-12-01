@@ -658,7 +658,8 @@ AssetLibrary::Entry* AssetLibrary::get(const std::string& rel) {
         }
         e->ok = e->model.load(root + "/" + file, nullptr, o);
         if (!e->ok) std::fprintf(stderr, "[asset] falha ao abrir %s\n", rel.c_str());
-        e->model.impostor = file.find("arvore") != std::string::npos || file.find("coqueiro") != std::string::npos;
+        e->model.impostor = file.find("arvore") != std::string::npos || file.find("coqueiro") != std::string::npos ||
+                            file.find("grama_seca") != std::string::npos || file.find("assets/plantas/") != std::string::npos;
         it = cache_.emplace(rel, std::move(e)).first;
     }
     return it->second->ok ? it->second.get() : nullptr;

@@ -2692,17 +2692,18 @@ void FreeEditor::drawBrush(Context& c, Result& res, const Rect& r) {
         if (!assetsScanned_) scanAssets(c);
         std::string cur = foliageAsset_ >= 0 && foliageAsset_ < (int)assetList_.size() ? assetList_[foliageAsset_].name : "(escolha um modelo)";
         {   // árvores prontas: de perto o modelo 3D, de longe a imagem de todos os ângulos
-            ImGui::TextDisabled("Adicionar árvores");
+            ImGui::TextDisabled("Adicionar árvores e grama");
             struct Tree { const char* label; const char* rel; float s0, s1, spacing, density; };
-            static const Tree trees[3] = {{"Árvore comum", "assets/arvore.glb", 1.2f, 1.7f, 5.0f, 0.06f},
+            static const Tree trees[4] = {{"Árvore comum", "assets/arvore.glb", 1.2f, 1.7f, 5.0f, 0.06f},
                                           {"Coqueiro A", "assets/casa_velha/coqueiro_a.glb", 7.5f, 9.5f, 4.0f, 0.06f},
-                                          {"Coqueiro B", "assets/casa_velha/coqueiro_b.glb", 7.5f, 9.5f, 4.0f, 0.06f}};
-            const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2) / 3;
-            for (int t = 0; t < 3; ++t) {
+                                          {"Coqueiro B", "assets/casa_velha/coqueiro_b.glb", 7.5f, 9.5f, 4.0f, 0.06f},
+                                          {"Grama seca", "assets/grama_seca.glb", 0.8f, 1.3f, 2.5f, 0.25f}};
+            const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
+            for (int t = 0; t < 4; ++t) {
                 int idx = -1;
                 for (int i = 0; i < (int)assetList_.size(); ++i)
                     if (assetList_[i].rel == trees[t].rel) { idx = i; break; }
-                if (t) ImGui::SameLine();
+                if (t % 2) ImGui::SameLine();
                 const bool sel = idx >= 0 && idx == foliageAsset_;
                 if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.85f, 0.85f, 1.0f)), ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.05f, 1.0f));
                 ImGui::BeginDisabled(idx < 0);
@@ -2715,6 +2716,29 @@ void FreeEditor::drawBrush(Context& c, Result& res, const Rect& r) {
                     status_ = std::string(trees[t].label) + ": segure o botão esquerdo no chão para plantar (Shift apaga)";
                 }
                 ImGui::EndDisabled();
+                if (sel) ImGui::PopStyleColor(2);
+            }
+            // plantas separadas de assets/scanned_plants... (tools/plantas.py): um botão para cada
+            ImGui::TextDisabled("Plantas e flores");
+            int col = 0;
+            for (int i = 0; i < (int)assetList_.size(); ++i) {
+                const Asset& a = assetList_[i];
+                if (a.rel.rfind("assets/plantas/", 0) != 0) continue;
+                std::string label = a.rel.substr(15, a.rel.size() - 15 - 4); // sem pasta e sem .glb
+                for (char& ch : label) if (ch == '_') ch = ' ';
+                if (col % 2) ImGui::SameLine();
+                ++col;
+                const bool sel = i == foliageAsset_;
+                if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.85f, 0.85f, 1.0f)), ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.05f, 1.0f));
+                if (ImGui::Button((label + "##pl" + a.rel).c_str(), ImVec2(bw, 30.0f))) {
+                    foliageAsset_ = i;
+                    const bool big = label.rfind("moita", 0) == 0 || label.rfind("flor roxa", 0) == 0;
+                    foliageScale_[0] = 0.8f;
+                    foliageScale_[1] = 1.3f;
+                    foliageSpacing_ = big ? 1.8f : 0.6f;
+                    foliageDensity_ = big ? 0.2f : 0.5f;
+                    status_ = label + ": segure o botão esquerdo no chão para plantar (Shift apaga)";
+                }
                 if (sel) ImGui::PopStyleColor(2);
             }
             ImGui::Dummy(ImVec2(0, 4));

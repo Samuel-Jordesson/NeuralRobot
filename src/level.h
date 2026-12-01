@@ -143,7 +143,8 @@ struct AssetLibrary {
     std::map<std::string, int> collision;
     int collisionOf(const std::string& rel) const {
         auto it = collision.find(rel.substr(0, rel.rfind('#'))); // parte de um arquivo: vale a do arquivo
-        return it == collision.end() ? Solid : it->second;
+        if (it != collision.end()) return it->second;
+        return rel.find("assets/plantas/") != std::string::npos ? None : Solid; // plantas do pincel: atravessa
     }
     void loadConfig();
     bool saveConfig() const;
