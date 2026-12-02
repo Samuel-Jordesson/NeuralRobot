@@ -51,6 +51,8 @@ add_executable(ga
   src/cover.cpp
   src/ragdoll.cpp
   src/level.cpp
+  src/edit_mesh.cpp
+    src/free_editor_shapes.cpp
   src/free_editor.cpp
   src/anim_editor.cpp
   src/mocap_video.cpp

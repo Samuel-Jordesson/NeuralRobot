@@ -103,6 +103,8 @@ void Weapon::update(const World& w, float dt) {
     flashTime -= dt;
 
     for (Tracer& t : tracers) t.traveled += kTracerSpeed * dt;
+    for (Beam& b : beams) b.age += dt;
+    beams.erase(std::remove_if(beams.begin(), beams.end(), [](const Beam& b) { return b.age > 0.25f; }), beams.end());
     tracers.erase(std::remove_if(tracers.begin(), tracers.end(),
                                  [](const Tracer& t) { return t.traveled - 2.0f > t.dist; }),
                   tracers.end());

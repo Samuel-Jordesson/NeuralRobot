@@ -1230,3 +1230,35 @@ std::vector<std::string> CharacterModel::listParts(const std::string& path) {
     if (real <= 1) out.clear();
     return out;
 }
+
+void CharacterModel::buildMesh(const std::vector<glm::vec3>& pos, const std::vector<glm::vec3>& nrm, const std::vector<glm::vec2>& uv,
+                               const std::vector<unsigned>& idx, const glm::vec3& color, float roughness, float metallic) {
+    reset();
+    std::vector<Vertex> verts(pos.size());
+    boundsMin = glm::vec3(1e9f);
+    boundsMax = glm::vec3(-1e9f);
+    for (size_t i = 0; i < pos.size(); ++i) {
+        Vertex& v = verts[i];
+        v = Vertex{};
+        v.pos[0] = pos[i].x; v.pos[1] = pos[i].y; v.pos[2] = pos[i].z;
+        v.nrm[0] = nrm[i].x; v.nrm[1] = nrm[i].y; v.nrm[2] = nrm[i].z;
+        v.uv[0] = uv[i].x; v.uv[1] = uv[i].y;
+        glm::vec3 t = std::fabs(nrm[i].y) > 0.9f ? glm::vec3(1, 0, 0) : glm::normalize(glm::cross(glm::vec3(0, 1, 0), nrm[i]));
+        v.tan[0] = t.x; v.tan[1] = t.y; v.tan[2] = t.z; v.tan[3] = 1.0f;
+        v.weights[0] = 1.0f;
+        boundsMin = glm::min(boundsMin, pos[i]);
+        boundsMax = glm::max(boundsMax, pos[i]);
+    }
+    Material m;
+    m.texBase = makeSolidTexture(linearToSrgb8(color.r), linearToSrgb8(color.g), linearToSrgb8(color.b), 255, true);
+    m.texMR = makeSolidTexture(255, 255, 255, 255, false);
+    m.texNormal = makeSolidTexture(128, 128, 255, 255, false);
+    m.texEmissive = makeSolidTexture(0, 0, 0, 255, true);
+    m.roughnessFactor = roughness;
+    m.metallicFactor = metallic;
+    materials.push_back(m);
+    materialNames.push_back("forma");
+    parts.push_back({0, (GLsizei)idx.size(), 0});
+    setupVao(vao_, vbo_, ebo_, verts, idx);
+    indexCount_ = (GLsizei)idx.size();
+}

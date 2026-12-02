@@ -70,7 +70,7 @@ bool Coat::loadSkirt(const std::string& root, const Skeleton& sk) {
                 parts_.push_back(q);
                 pos.push_back(p);
                 // perto da cintura segue o corpo; embaixo fica solto (só volta devagar para a forma)
-                follow.push_back(pin >= 0.99f ? 1.0f : 0.004f + 0.3f * pin * pin);
+                follow.push_back(pin >= 0.99f ? 1.0f : 0.004f + 0.3f * pin * pin + 0.6f * pin * pin * pin * pin);
             }
             rv2p.push_back(it->second);
             uv.push_back(t);
@@ -134,7 +134,7 @@ void Coat::update(const Skeleton& sk, const glm::mat4& model, const glm::mat4* s
         seg(THIGH_R, 0.105f);
         seg(SHIN_L, 0.08f);
         seg(SHIN_R, 0.08f);
-        skirt_.capsules.push_back({P(HIPS, {0.0f, 0.82f, -0.02f}), P(HIPS, {0.0f, 1.0f, -0.02f}), 0.16f});
+        skirt_.capsules.push_back({P(HIPS, {0.0f, 0.80f, -0.02f}), P(HIPS, {0.0f, 0.90f, -0.02f}), 0.12f});
         Wind air = wind;
         air.on = false;
         skirt_.step(dt, w, {}, {}, air, t);

@@ -5,6 +5,7 @@
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -61,6 +62,7 @@ public:
     glm::mat4 cineProj(float aspect) const;
     glm::vec3 cineEye() const;
     bool dofOn() const { return dof_; }
+    bool studio() const { return active_ && studio_; } // fundo de estúdio (escuro com grade) em vez do cenário
     float focusDist() const { return focus_; }
     float focalMm() const { return focal_; }
     float fstop() const { return fstop_; }
@@ -102,6 +104,23 @@ private:
     Pose pose_;             // pose mostrada (chaves + mexida ainda não gravada)
     bool poseEdited_ = false;
     int selBone_ = HIPS;
+    // rig de animação (como no Maya): controles FK (girar osso), IK (mãos e pés) e do corpo (COG),
+    // com manipulador de setas (mover, W) e anéis (girar, E)
+    int selKind_ = 0;        // 0 osso (FK), 1 controle IK, 2 corpo inteiro (COG)
+    int ik_ = 0;             // 0 mão esq, 1 mão dir, 2 pé esq, 3 pé dir
+    int gizmoMode_ = 1;      // 0 mover, 1 girar
+    int gAxis_ = -1;         // eixo pego: 0 X, 1 Y, 2 Z, 3 livre (centro)
+    bool gDrag_ = false;
+    glm::vec3 ikTarget_{0.0f};
+    int gizmoKind() const;   // 0 mover, 1 girar (o que vale para a seleção atual)
+    glm::vec3 gizmoCenter() const;
+    glm::mat3 gizmoAxes() const;
+    float gizmoLen() const;
+    glm::vec3 ikCtlPos(int k) const; // onde fica o controle IK (espaço do personagem)
+    void ikSolve(const Skeleton& sk, const glm::vec3& target);
+    void ikKey();
+    bool projC(const glm::vec3& p, glm::vec2& s) const; // ponto no espaço do personagem -> tela
+    void drawRig(struct ImDrawList* dl, const Skeleton& sk) const;
     bool dragging_ = false, draggingRoot_ = false;
     glm::vec3 jointScreen_[BONE_COUNT];
     glm::mat4 globals_[BONE_COUNT];
@@ -112,6 +131,33 @@ private:
 
     // captura de movimento pela câmera
     void mocapUi();
+    // gerar animação a partir de um vídeo (MediaPipe em tools/mocap/video_mocap.py, roda em segundo plano)
+    void videoUi();
+    void videoPoll();
+    const Skeleton* sk_ = nullptr;
+    bool videoMode_ = false;
+    bool studio_ = true;
+    std::string videoPath_;
+    bool videoStanding_ = true;
+    struct VideoJob;
+    std::shared_ptr<VideoJob> job_;
+    // prévia do vídeo escolhido (quadros pequenos decodificados pelo ffmpeg em segundo plano)
+    struct VideoFrames;
+    std::shared_ptr<VideoFrames> vid_;
+    unsigned vidTex_ = 0;
+    int vidShown_ = -1;
+    float vidClock_ = 0.0f;
+    std::string vidAnim_; // animação gerada deste vídeo: a prévia segue a linha do tempo
+    void loadVideoPreview(const std::string& path);
+    void videoPreview();
+    // o que a IA viu no vídeo (pontos 2D por quadro) desenhado por cima da prévia
+    float ovFps_ = 30.0f;
+    std::vector<std::vector<glm::vec3>> overlay_; // x, y (0..1 na imagem), visibilidade
+    bool showOverlay_ = true;
+    float qualDetect_ = -1.0f, qualVis_ = -1.0f, qualGuess_ = 0.0f, vidOffset_ = 0.0f;
+    int qualCalib_ = 0;
+    void loadOverlay(const std::string& path);
+    std::string delAsk_; // animação esperando confirmação para apagar
     void bakeRecording();
     MocapLive mocap_;
     PanelLayout layout_; // tamanho dos painéis (arrastando as divisórias)

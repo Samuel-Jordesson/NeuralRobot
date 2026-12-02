@@ -69,6 +69,7 @@ void forEachField(GraphicsSettings& s, F&& f) {
     f("sunAzimuth", &s.sunAzimuth);
     f("fogDensity", &s.fogDensity);
     f("treeDetailDist", &s.treeDetailDist);
+    f("grassDetailDist", &s.grassDetailDist);
     f("clouds", &s.clouds);
     f("wind", &s.wind);
     f("windStrength", &s.windStrength);

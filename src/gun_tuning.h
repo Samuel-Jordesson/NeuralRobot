@@ -32,6 +32,16 @@ struct GunTuning {
     GunSwayCfg sway[kSlotCount]{{true, 1, 0.0f, 90.0f, 8.0f, 0.6f, 10.0f}, {}, {}}; // cintura: firme, pelo cabo
 };
 
+// Braço robótico mirando (editor: Editar arma > Braço). Graus; esticar em %.
+struct ArmAimCfg {
+    glm::vec2 shoulder{0.0f};          // x = sobe/desce, y = esquerda/direita
+    glm::vec2 elbow{0.0f};             // x = dobra para cima/baixo, y = para os lados
+    glm::vec3 wrist{69.0f, 0.0f, 0.0f}; // x = levanta a mão, y = vira para os lados, z = gira
+    float fingers = 0.05f, thumb = 0.1f; // dobra dos dedos (0 aberta .. 1 fechada)
+    float stretch = 55.0f;             // quanto estica (%)
+};
+ArmAimCfg& armAimCfg();
+
 GunTuning& gunTuning(const GunDef& d);
 // Matriz da arma (espaço canônico -> qualquer) com o ajuste aplicado.
 glm::mat4 applyGunOffset(const glm::mat4& gun, const GunDef& d, const GunOffset& o);

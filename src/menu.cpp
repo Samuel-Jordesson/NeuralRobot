@@ -437,10 +437,10 @@ Action drawPauseMenu(GraphicsSettings& gs, bool& changed, bool asWindow) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Câmera voando pelo cenário: seleciona e move tudo (G/R/S como no Blender), troca texturas e salva");
     {   // cenário: o de teste (arena) ou o oficial (o do jogo final; a versão compilada usa sempre esse)
-        const char* names[SceneCount];
-        for (int i = 0; i < SceneCount; ++i) names[i] = sceneName(i);
+        std::vector<const char*> names(sceneCount());
+        for (int i = 0; i < sceneCount(); ++i) names[i] = sceneName(i);
         int sc = gs.scene;
-        if (combo("Cenário", "##scene", &sc, names, SceneCount, "Troca na hora; a versão compilada usa sempre a Casa velha")) {
+        if (combo("Cenário", "##scene", &sc, names.data(), (int)names.size(), "Troca na hora; a versão compilada usa sempre a Casa velha")) {
             gs.scene = sc;
             action = Action::ChangeScene;
         }
@@ -510,6 +510,10 @@ Action drawPauseMenu(GraphicsSettings& gs, bool& changed, bool asWindow) {
             section("Árvores");
             quality |= sliderF("Distância do 3D", "##treedist", &gs.treeDetailDist, 5.0f, 150.0f, "%.0f m",
                                "Até essa distância a árvore é o modelo 3D; mais longe vira a imagem de todos os ângulos (bem mais leve). A troca é suave em 10 m");
+
+            section("Grama e plantas");
+            quality |= sliderF("Distância do 3D", "##grassdist", &gs.grassDetailDist, 3.0f, 100.0f, "%.0f m",
+                               "Até essa distância a grama e as plantas são o modelo 3D (e se mexem quando alguém passa); mais longe viram a imagem de todos os ângulos (bem mais leve)");
 
             section("Iluminação");
             quality |= checkbox("Oclusão de ambiente (SSAO)", "##ssao", &gs.ssao,
@@ -600,8 +604,20 @@ Action drawPauseMenu(GraphicsSettings& gs, bool& changed, bool asWindow) {
 
 void drawCombatHud(const CombatHud& h) {
     ImGuiIO& io = ImGui::GetIO();
-    const float W = io.DisplaySize.x, H = io.DisplaySize.y, sc = g_scale;
+    const bool rect = h.x1 > h.x0;
+    const float W = rect ? h.x1 - h.x0 : io.DisplaySize.x, H = rect ? h.y1 - h.y0 : io.DisplaySize.y, sc = g_scale;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
+    // desenha como se a área fosse a janela toda e no fim desloca tudo para dentro dela
+    const int vtx0 = dl->VtxBuffer.Size;
+    if (rect) dl->PushClipRect(ImVec2(h.x0, h.y0), ImVec2(h.x1, h.y1));
+    struct Shift {
+        ImDrawList* dl; int v0; float x, y; bool on;
+        ~Shift() {
+            if (!on) return;
+            for (int i = v0; i < dl->VtxBuffer.Size; ++i) { dl->VtxBuffer[i].pos.x += x; dl->VtxBuffer[i].pos.y += y; }
+            dl->PopClipRect();
+        }
+    } shift{dl, vtx0, h.x0, h.y0, rect};
     // levou tiro: bordas da tela ficam vermelhas (mais forte com pouca vida)
     float red = std::clamp(h.hurtFlash * 0.55f + (1.0f - h.health / 100.0f) * 0.35f, 0.0f, 0.8f);
     if (h.dead) red = 0.6f;
@@ -686,14 +702,37 @@ EditorAction drawGunEditor(GunEditor& ed, const char* const* gunNames, const boo
     ImGui::PopStyleColor();
 
     section("Arma");
-    float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * (gunCount - 1)) / gunCount;
-    for (int i = 0; i < gunCount; ++i) {
+    float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * gunCount) / (gunCount + 1);
+    for (int i = 0; i <= gunCount; ++i) { // o último é o braço robótico
         if (i) ImGui::SameLine();
         bool sel = ed.gun == i;
         if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.85f));
-        if (ImGui::Button(gunNames[i], ImVec2(bw, 38 * g_scale))) ed.gun = i;
+        if (ImGui::Button(i < gunCount ? gunNames[i] : "Braço", ImVec2(bw, 38 * g_scale))) ed.gun = i;
         if (sel) ImGui::PopStyleColor();
     }
+    bool ch = false;
+    if (ed.gun >= gunCount) { // braço robótico: pose de mira
+        ArmAimCfg& c = armAimCfg();
+        const char* anims[] = {"Parado", "Andando", "Correndo"};
+        combo("Animação", "##anim", &ed.anim, anims, 3);
+        section("Ombro (graus)");
+        ch |= sliderF("Sobe / desce", "##ash", &c.shoulder.x, -90.0f, 90.0f, "%.0f°", "Braço inteiro mais para cima ou para baixo");
+        ch |= sliderF("Esquerda / direita", "##asy", &c.shoulder.y, -90.0f, 90.0f, "%.0f°");
+        section("Cotovelo (graus)");
+        ch |= sliderF("Dobra cima / baixo", "##aeb", &c.elbow.x, -120.0f, 120.0f, "%.0f°");
+        ch |= sliderF("Dobra para os lados", "##aey", &c.elbow.y, -120.0f, 120.0f, "%.0f°");
+        section("Mão (graus)");
+        ch |= sliderF("Levantar", "##awx", &c.wrist.x, -90.0f, 90.0f, "%.0f°", "90 = dedos para cima, 0 = reta, negativo = para baixo");
+        ch |= sliderF("Virar para os lados", "##awy", &c.wrist.y, -90.0f, 90.0f, "%.0f°");
+        ch |= sliderF("Girar", "##awz", &c.wrist.z, -180.0f, 180.0f, "%.0f°", "Gira a mão em volta do próprio eixo");
+        ch |= sliderF("Dedos", "##afg", &c.fingers, 0.0f, 1.0f, "%.2f", "0 = abertos, 1 = fechados");
+        ch |= sliderF("Polegar", "##ath", &c.thumb, 0.0f, 1.0f, "%.2f");
+        section("Braço");
+        ch |= sliderF("Esticar", "##ast", &c.stretch, 0.0f, 150.0f, "%.0f%%", "Quanto o braço cresce ao mirar");
+        if (ImGui::Button("Pose padrão", ImVec2(-1, 32 * g_scale))) { c = ArmAimCfg(); ch = true; }
+    }
+    if (ed.gun >= gunCount) goto footer;
+    {
     const bool rifle = gunIsRifle[ed.gun];
 
     section("Modo");
@@ -721,7 +760,6 @@ EditorAction drawGunEditor(GunEditor& ed, const char* const* gunNames, const boo
     GunOffset& o = ed.mode == 0 ? t.aim : ed.mode == 1 ? t.carry : t.body[rifle ? ed.slot : 0];
 
     section("Posição (cm)");
-    bool ch = false;
     ch |= sliderF("Frente / trás", "##mx", &o.move.x, -40.0f, 40.0f, "%.1f", "Para onde o cano aponta");
     ch |= sliderF("Cima / baixo", "##my", &o.move.y, -40.0f, 40.0f, "%.1f");
     ch |= sliderF("Direita / esquerda", "##mz", &o.move.z, -40.0f, 40.0f, "%.1f");
@@ -749,6 +787,8 @@ EditorAction drawGunEditor(GunEditor& ed, const char* const* gunNames, const boo
         ImGui::EndDisabled();
         if (ImGui::Button("Balanço padrão", ImVec2(-1, 32 * g_scale))) { sw = GunTuning().sway[sl]; ch = true; }
     }
+    }
+footer:
     if (ch) { ed.dirty = true; ed.status.clear(); }
 
     // rodapé: aplicar / desfazer / voltar / compilar

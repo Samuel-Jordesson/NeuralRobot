@@ -1,5 +1,5 @@
 #version 330 core
-// Efeitos de tiro. Tipos: 0 faísca (rastro), 1 fumaça/poeira, 2 rastro da bala, 3 clarão do cano.
+// Efeitos de tiro. Tipos: 0 faísca (rastro), 1 fumaça/poeira, 2 rastro da bala, 3 clarão do cano, 4 relâmpago.
 // Aditivos (0, 2, 3) saem como cor * intensidade; a fumaça usa alpha normal.
 in vec2 vUV;
 in vec4 vColor;
@@ -22,6 +22,15 @@ void main() {
     } else if (vKind == 2) {   // rastro da bala
         float a = exp(-uv.x * uv.x * 5.0) * uv.y;
         FragColor = vec4(vColor.rgb * a * vColor.a, 1.0);
+    } else if (vKind == 5) {   // linha da grade do estúdio: sólida com borda macia
+        float a = 1.0 - smoothstep(0.5, 1.0, abs(uv.x));
+        FragColor = vec4(vColor.rgb * a * vColor.a, 1.0);
+    } else if (vKind == 4) {   // relâmpago: núcleo branco fino + brilho azul largo
+        float x = abs(uv.x);
+        float core = exp(-x * x * 90.0);
+        float glow = exp(-x * 5.0) * 0.28;
+        vec3 c = mix(vColor.rgb, vec3(max(vColor.r, max(vColor.g, vColor.b))), core * 0.85);
+        FragColor = vec4(c * (core * 1.4 + glow) * vColor.a, 1.0);
     } else {                   // clarão: núcleo + estrela de 4/6 pontas
         float r = length(uv);
         float ang = atan(uv.y, uv.x);

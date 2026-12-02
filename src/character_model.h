@@ -53,6 +53,9 @@ public:
     // mvp != nullptr: só os blocos dentro desse frustum (modelo dividido com chunkSize).
     void draw(const glm::mat4* mvp = nullptr) const;
     void drawPart(size_t i, const glm::mat4* mvp = nullptr) const;
+    // Malha feita no programa (formas do editor): triângulos com normal e uv, uma cor só.
+    void buildMesh(const std::vector<glm::vec3>& pos, const std::vector<glm::vec3>& nrm, const std::vector<glm::vec2>& uv,
+                   const std::vector<unsigned>& idx, const glm::vec3& color, float roughness, float metallic);
     // Solta a malha e as texturas (para carregar de novo, ex.: recortar a porta em outro lugar).
     void reset();
     // Troca a textura de cor de um material por uma imagem (PNG/JPG). false se não abriu.
@@ -81,7 +84,8 @@ public:
     std::vector<Material> materials;
     std::vector<Part> parts;
     std::vector<Chunk> chunks;
-    bool impostor = false;    // árvore: de longe vira impostor octaédrico (fotos de todos os ângulos)
+    bool impostor = false;
+    bool grass = false;       // grama/planta: se dobra quando alguém passa e tem distância do 3D própria    // árvore: de longe vira impostor octaédrico (fotos de todos os ângulos)
     bool hasAlphaCut = false; // algum material com recorte (os passos de sombra/profundidade usam a textura)
 
     // Refaz os vãos (opt.cuts) a partir da malha guardada no load (keepSource), sem ler o arquivo.

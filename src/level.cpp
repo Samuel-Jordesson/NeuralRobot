@@ -7,12 +7,76 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <cctype>
+#include <deque>
 #include <map>
 #include <sstream>
 
-const char* sceneName(int id) { return id == SceneOfficial ? "Oficial" : id == SceneCasa ? "Casa velha" : "Teste (arena)"; }
-static const char* sceneBase(int id) { return id == SceneOfficial ? "levels/oficial" : id == SceneCasa ? "levels/casa_velha" : "levels/teste"; }
-const char* sceneFile(int id) { return id == SceneOfficial ? "levels/oficial.txt" : id == SceneCasa ? "levels/casa_velha.txt" : "levels/teste.txt"; }
+// cenas criadas pelo usuário no editor (levels/cenas.txt: uma por linha "nome|arquivo_base")
+namespace {
+struct UserScene { std::string name, base, file; };
+std::deque<UserScene> g_user;
+std::string g_root;
+void saveUserScenes() {
+    if (g_root.empty()) return;
+    std::ofstream f(g_root + "/levels/cenas.txt");
+    for (auto& u : g_user) f << u.name << "|" << u.base << "\n";
+}
+} // namespace
+int sceneCount() { return SceneCount + (int)g_user.size(); }
+void loadUserScenes(const std::string& root) {
+    g_root = root;
+    g_user.clear();
+    std::ifstream f(root + "/levels/cenas.txt");
+    std::string line;
+    while (std::getline(f, line)) {
+        size_t bar = line.find('|');
+        if (bar == std::string::npos || bar == 0) continue;
+        UserScene u{line.substr(0, bar), line.substr(bar + 1), ""};
+        u.file = u.base + ".txt";
+        g_user.push_back(u);
+    }
+}
+int addUserScene(const std::string& name) {
+    std::string slug;
+    for (char ch : name) {
+        unsigned char u = (unsigned char)ch;
+        if (std::isalnum(u)) slug += (char)std::tolower(u);
+        else if (!slug.empty() && slug.back() != '_') slug += '_';
+    }
+    if (slug.empty()) slug = "cena";
+    std::string base = "levels/u_" + slug;
+    for (int n = 2;; ++n) {
+        bool used = false;
+        for (auto& u : g_user) used |= u.base == base;
+        if (!used) break;
+        base = "levels/u_" + slug + "_" + std::to_string(n);
+    }
+    g_user.push_back({name, base, base + ".txt"});
+    saveUserScenes();
+    return sceneCount() - 1;
+}
+bool removeUserScene(int id) {
+    if (id < SceneCount || id >= sceneCount()) return false;
+    const UserScene u = g_user[id - SceneCount];
+    std::error_code ec;
+    for (const char* suf : {".txt", "_pintura.png", "_relevo.bin"}) std::filesystem::remove(g_root + "/" + u.base + suf, ec);
+    g_user.erase(g_user.begin() + (id - SceneCount));
+    saveUserScenes();
+    return true;
+}
+const char* sceneName(int id) {
+    if (id >= SceneCount && id < sceneCount()) return g_user[id - SceneCount].name.c_str();
+    return id == SceneOfficial ? "Oficial" : id == SceneCasa ? "Casa velha" : "Teste (arena)";
+}
+static const char* sceneBase(int id) {
+    if (id >= SceneCount && id < sceneCount()) return g_user[id - SceneCount].base.c_str();
+    return id == SceneOfficial ? "levels/oficial" : id == SceneCasa ? "levels/casa_velha" : "levels/teste";
+}
+const char* sceneFile(int id) {
+    if (id >= SceneCount && id < sceneCount()) return g_user[id - SceneCount].file.c_str();
+    return id == SceneOfficial ? "levels/oficial.txt" : id == SceneCasa ? "levels/casa_velha.txt" : "levels/teste.txt";
+}
 std::string scenePaintFile(int id) { return std::string(sceneBase(id)) + "_pintura.png"; }
 std::string sceneTerrainFile(int id) { return std::string(sceneBase(id)) + "_relevo.bin"; }
 
@@ -223,6 +287,12 @@ std::string LevelLayout::serialize() const {
     if (cloths.empty()) o << "nocloths\n";
     for (size_t i = 0; i < spawns.size(); ++i)
         o << "spawn " << spawns[i].x << " " << spawns[i].y << " " << spawns[i].z << " " << glm::degrees(spawnYaw[i]) << "\n";
+    for (const ShapePlace& s : shapes)
+        o << "forma " << s.name << " " << s.pos.x << " " << s.pos.y << " " << s.pos.z << " " << s.rot.x << " " << s.rot.y << " "
+          << s.rot.z << " " << s.scale.x << " " << s.scale.y << " " << s.scale.z << " " << s.color.r << " " << s.color.g << " "
+          << s.color.b << " " << s.rough << " " << s.metal << " " << (s.smooth ? 1 : 0) << " " << (s.collide ? 1 : 0) << " "
+          << s.mesh.serialize() << "\n";
+    for (const glm::vec4& t : targets) o << "alvo " << t.x << " " << t.y << " " << t.z << " " << t.w << "\n";
     for (const auto& [m, kind] : mannequins) o << "manequim " << m.x << " " << m.y << " " << m.z << " " << m.w << " " << kind << "\n";
     for (const glm::vec4& r : robots) o << "robo " << r.x << " " << r.y << " " << r.z << " " << r.w << "\n";
     if (paintOn) {
@@ -355,6 +425,20 @@ bool LevelLayout::parse(const std::string& text) {
             l >> p.x >> p.y >> p.z >> y;
             spawns.push_back(p);
             spawnYaw.push_back(glm::radians(y));
+        } else if (k == "forma") {
+            ShapePlace s;
+            int sm = 0, co = 1;
+            l >> s.name >> s.pos.x >> s.pos.y >> s.pos.z >> s.rot.x >> s.rot.y >> s.rot.z >> s.scale.x >> s.scale.y >> s.scale.z >>
+                s.color.r >> s.color.g >> s.color.b >> s.rough >> s.metal >> sm >> co;
+            s.smooth = sm != 0;
+            s.collide = co != 0;
+            std::string rest;
+            std::getline(l, rest);
+            if (s.mesh.parse(rest)) shapes.push_back(s);
+        } else if (k == "alvo") {
+            glm::vec4 t(0.0f);
+            l >> t.x >> t.y >> t.z >> t.w;
+            targets.push_back(t);
         } else if (k == "manequim") {
             glm::vec4 m(0.0f);
             int kind = 0;
@@ -454,6 +538,19 @@ void defaultTestLayout(LevelLayout& L) {
     L.cloths = {cortina, toalha};
 }
 
+Arena buildEmptyScene(World& w, LevelLayout& L) {
+    w = World();
+    Arena a;
+    a.door.enabled = false;
+    a.spawns = L.spawns;
+    a.spawnYaw = L.spawnYaw;
+    a.robots = L.robots;
+    a.mannequins = L.mannequins;
+    a.targets = L.targets;
+    addExtraDoors(w, a, L);
+    return a;
+}
+
 Arena buildTestScene(World& w, LevelLayout& L, std::vector<Table>& tables) {
     w = World::makeTestMap();
     Arena a = Arena::build(w); // paredes, caixotes e porta da arena (a porta vem do layout)
@@ -464,6 +561,7 @@ Arena buildTestScene(World& w, LevelLayout& L, std::vector<Table>& tables) {
     a.spawnYaw = L.spawnYaw;
     a.robots = L.robots;
     a.mannequins = L.mannequins;
+    a.targets = L.targets;
     // caixas movidas no editor (paredes, blocos, caixotes)
     for (auto& [i, b] : L.boxes)
         if (i >= 0 && i < (int)w.boxes.size()) { w.boxes[i].min = b.first; w.boxes[i].max = b.second; }
@@ -638,6 +736,7 @@ Arena OfficialLevel::build(World& w, std::vector<RenderScene::Prop>& props, cons
     a.spawnYaw = L.spawnYaw;
     a.robots = L.robots;
     a.mannequins = L.mannequins;
+    a.targets = L.targets;
     return a;
 }
 
@@ -660,6 +759,8 @@ AssetLibrary::Entry* AssetLibrary::get(const std::string& rel) {
         if (!e->ok) std::fprintf(stderr, "[asset] falha ao abrir %s\n", rel.c_str());
         e->model.impostor = file.find("arvore") != std::string::npos || file.find("coqueiro") != std::string::npos ||
                             file.find("grama_seca") != std::string::npos || file.find("assets/plantas/") != std::string::npos;
+        e->model.grass = file.find("grama") != std::string::npos || file.find("assets/plantas/") != std::string::npos ||
+                         file.find("weed_plant") != std::string::npos || file.find("nettle_plant") != std::string::npos;
         it = cache_.emplace(rel, std::move(e)).first;
     }
     return it->second->ok ? it->second.get() : nullptr;
@@ -810,4 +911,10 @@ void AssetLibrary::build(World& w, std::vector<RenderScene::Prop>& props, const 
             dynamics.push_back(d);
         }
     }
+}
+
+glm::mat4 ShapePlace::matrix() const {
+    return glm::translate(glm::mat4(1.0f), pos) * glm::rotate(glm::mat4(1.0f), glm::radians(rot.y), glm::vec3(0, 1, 0)) *
+           glm::rotate(glm::mat4(1.0f), glm::radians(rot.x), glm::vec3(1, 0, 0)) *
+           glm::rotate(glm::mat4(1.0f), glm::radians(rot.z), glm::vec3(0, 0, 1)) * glm::scale(glm::mat4(1.0f), scale);
 }

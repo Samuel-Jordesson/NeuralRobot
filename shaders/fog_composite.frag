@@ -13,11 +13,13 @@ uniform int uUseVol;
 uniform mat4 uInvViewProj;
 uniform mat4 uProj;
 uniform float uSkyFogDist;
+uniform int uStudio;
 
 float viewZ(float d) { return -uProj[3][2] / ((d * 2.0 - 1.0) + uProj[2][2]); }
 
 void main() {
     vec3 scene = texture(uScene, vUV).rgb;
+    if (uStudio == 1) { FragColor = vec4(scene, 1.0); return; } // estúdio: sem névoa
     float z = texture(uDepth, vUV).r;
     vec4 fog;
     if (uUseVol == 1) {

@@ -167,6 +167,7 @@ glm::vec3 FreeEditor::selPos(Context& c) const {
     case Spawn: return c.layout.spawns[idx_];
     case Start: return c.layout.start;
     case Light: return c.layout.lights[idx_].pos;
+    case Shape: return c.layout.shapes[idx_].pos;
     case Gun: {
         auto g = c.layout.guns.find(idx_);
         return g != c.layout.guns.end() ? g->second.first : c.gunPos[idx_];
@@ -185,6 +186,7 @@ std::string FreeEditor::selName(const Context& c) const {
     case ClothSel: std::snprintf(buf, sizeof(buf), "Tecido %d", idx_ + 1); return buf;
     case Spawn: std::snprintf(buf, sizeof(buf), "Inimigo %d", idx_ + 1); return buf;
     case Start: return "Início do personagem";
+    case Shape: return c.layout.shapes[idx_].name;
     case Gun: return idx_ < (int)c.gunNames.size() ? "Arma: " + c.gunNames[idx_] : "Arma";
     case Light: {
         const char* t[] = {"pontual", "spot", "ambiente", "sol", "área"};
@@ -259,6 +261,28 @@ void FreeEditor::pick(const Ray& r, Context& c, bool add) {
         consider(Gun, (int)i, rayBox(r.o, r.d, g - glm::vec3(0.4f, 0.05f, 0.4f), g + glm::vec3(0.4f, 0.3f, 0.4f), in), false);
     }
     marker(Start, 0, c.layout.start);
+    for (size_t i = 0; i < c.layout.shapes.size(); ++i) { // formas: triângulos de verdade
+        const ShapePlace& sp = c.layout.shapes[i];
+        const glm::mat4 M = sp.matrix();
+        float bt = -1.0f;
+        for (const auto& fc : sp.mesh.f)
+            for (size_t k = 1; k + 1 < fc.size(); ++k) {
+                glm::vec3 a = glm::vec3(M * glm::vec4(sp.mesh.v[fc[0]], 1.0f)), b = glm::vec3(M * glm::vec4(sp.mesh.v[fc[k]], 1.0f)),
+                          cc = glm::vec3(M * glm::vec4(sp.mesh.v[fc[k + 1]], 1.0f));
+                glm::vec3 e1 = b - a, e2 = cc - a, pv = glm::cross(r.d, e2);
+                float det = glm::dot(e1, pv);
+                if (std::fabs(det) < 1e-9f) continue;
+                glm::vec3 tv = r.o - a;
+                float u = glm::dot(tv, pv) / det;
+                if (u < 0 || u > 1) continue;
+                glm::vec3 qv = glm::cross(tv, e1);
+                float w = glm::dot(r.d, qv) / det;
+                if (w < 0 || u + w > 1) continue;
+                float t = glm::dot(e2, qv) / det;
+                if (t > 0 && (bt < 0 || t < bt)) bt = t;
+            }
+        if (bt > 0) consider(Shape, (int)i, bt, false);
+    }
     for (size_t i = 0; i < c.layout.lights.size(); ++i) {
         bool in = false;
         const glm::vec3& p = c.layout.lights[i].pos;
@@ -324,6 +348,7 @@ void FreeEditor::validateSel(Context& c) {
         case ExtraDoor: return i < (int)c.layout.extraDoors.size();
         case ClothSel: return i < (int)c.layout.cloths.size();
         case Light: return i < (int)c.layout.lights.size();
+        case Shape: return i < (int)c.layout.shapes.size();
         case Gun: return i < (int)c.gunPos.size();
         default: return true;
         }
@@ -387,6 +412,7 @@ void FreeEditor::captureSel(Context& c) {
     } else if (kind_ == Box) { bmin0_ = c.world.boxes[idx_].min; bmax0_ = c.world.boxes[idx_].max; }
     else if (kind_ == DoorSel) scale0_ = c.layout.doorWidth;
     else if (kind_ == Light) { yaw0_ = c.layout.lights[idx_].yaw; scale0_ = c.layout.lights[idx_].range; }
+    else if (kind_ == Shape) { yaw0_ = glm::radians(c.layout.shapes[idx_].rot.y); bmin0_ = c.layout.shapes[idx_].scale; }
     else if (kind_ == ClothSel) { yaw0_ = c.layout.cloths[idx_].yaw; scale0_ = c.layout.cloths[idx_].width; bmin0_.x = c.layout.cloths[idx_].height; }
 }
 
@@ -409,6 +435,7 @@ void FreeEditor::moveSel(Context& c, const glm::vec3& delta) {
     case ExtraDoor: c.layout.extraDoors[idx_].hinge = p; break;
     case ClothSel: c.layout.cloths[idx_].pos = p; break;
     case Light: c.layout.lights[idx_].pos = p; break;
+    case Shape: c.layout.shapes[idx_].pos = p; break;
     default: break;
     }
 }
@@ -506,10 +533,15 @@ void FreeEditor::applyGesture(GLFWwindow* win, Context& c, int fbw, int fbh) {
         else if (kind_ == Start) c.layout.startYaw = yaw;
         else if (kind_ == Gun) c.layout.guns[idx_] = {np, yaw};
         else if (kind_ == Light) c.layout.lights[idx_].yaw = yaw;
+        else if (kind_ == Shape) c.layout.shapes[idx_].rot.y = glm::degrees(yaw);
         else if (kind_ == ClothSel) c.layout.cloths[idx_].yaw = yaw;
     } else if (mode_ == 3) {
         float f = std::exp((float)(mx - mx0_) * 0.005f);
         if (kind_ == Prop) { c.layout.props[idx_].scale = std::max(0.01f, scale0_ * f); livePropModel(c); }
+        else if (kind_ == Shape) {
+            glm::vec3 k(axis_ < 0 || axis_ == 0 ? f : 1.0f, axis_ < 0 || axis_ == 1 ? f : 1.0f, axis_ < 0 || axis_ == 2 ? f : 1.0f);
+            c.layout.shapes[idx_].scale = glm::max(bmin0_ * k, glm::vec3(0.01f));
+        }
         else if (kind_ == Box) {
             glm::vec3 ctr = (bmin0_ + bmax0_) * 0.5f, half = (bmax0_ - bmin0_) * 0.5f;
             glm::vec3 k(axis_ < 0 || axis_ == 0 ? f : 1.0f, axis_ < 0 || axis_ == 1 ? f : 1.0f, axis_ < 0 || axis_ == 2 ? f : 1.0f);
@@ -556,6 +588,11 @@ void FreeEditor::restore(Context& c) {
     case Gun: c.layout.guns[idx_] = {pos0_, yaw0_}; break;
     case ExtraDoor: c.layout.extraDoors[idx_].hinge = pos0_; break;
     case ClothSel: c.layout.cloths[idx_].pos = pos0_; c.layout.cloths[idx_].yaw = yaw0_; c.layout.cloths[idx_].width = scale0_; c.layout.cloths[idx_].height = bmin0_.x; break;
+    case Shape:
+        c.layout.shapes[idx_].pos = pos0_;
+        c.layout.shapes[idx_].rot.y = glm::degrees(yaw0_);
+        c.layout.shapes[idx_].scale = bmin0_;
+        break;
     case Light:
         c.layout.lights[idx_].pos = pos0_;
         c.layout.lights[idx_].yaw = yaw0_;
@@ -633,6 +670,16 @@ bool FreeEditor::duplicateSelected(Context& c) {
     } else if (kind_ == ClothSel) {
         c.layout.cloths.push_back(c.layout.cloths[idx_]);
         idx_ = (int)c.layout.cloths.size() - 1;
+    } else if (kind_ == Shape) {
+        ShapePlace s = c.layout.shapes[idx_];
+        std::string base = s.name;
+        while (!base.empty() && (std::isdigit((unsigned char)base.back()) || base.back() == '_')) base.pop_back();
+        int n = 2;
+        auto taken = [&](const std::string& nm) { for (auto& o : c.layout.shapes) if (o.name == nm) return true; return false; };
+        do s.name = base + "_" + std::to_string(n++);
+        while (taken(s.name));
+        c.layout.shapes.push_back(s);
+        idx_ = (int)c.layout.shapes.size() - 1;
     } else if (kind_ == Light) {
         c.layout.lights.push_back(c.layout.lights[idx_]);
         idx_ = (int)c.layout.lights.size() - 1;
@@ -684,6 +731,9 @@ bool FreeEditor::removeSelected(Context& c) {
     } else if (kind_ == Spawn && c.layout.spawns.size() > 1) {
         c.layout.spawns.erase(c.layout.spawns.begin() + idx_);
         c.layout.spawnYaw.erase(c.layout.spawnYaw.begin() + idx_);
+    } else if (kind_ == Shape) {
+        c.layout.shapes.erase(c.layout.shapes.begin() + idx_);
+        editMesh_ = false;
     } else if (kind_ == Light) {
         c.layout.lights.erase(c.layout.lights.begin() + idx_);
     } else if (kind_ == ExtraDoor) {
@@ -706,6 +756,11 @@ bool FreeEditor::removeSelected(Context& c) {
 FreeEditor::Rect FreeEditor::viewRect(float W, float H) const {
     const float top = std::max(56.0f, H * 0.068f);
     return {layout_.l * W, top, W * (1.0f - layout_.r), H * (1.0f - layout_.b)};
+}
+
+void FreeEditor::viewArea(float W, float H, float& x0, float& y0, float& x1, float& y1) const {
+    const Rect r = viewRect(W, H);
+    x0 = r.x0; y0 = r.y0; x1 = r.x1; y1 = r.y1;
 }
 
 glm::mat4 FreeEditor::viewportFix(float W, float H, float fullAspect) const {
@@ -868,7 +923,7 @@ FreeEditor::Result FreeEditor::update(GLFWwindow* win, float dt, Context& c, int
         redo_.clear();
         lastLayout_ = c.layout.serialize();
         lastScene_ = c.sceneId;
-    } else if (mode_ == 0 && gizmoAxis_ < 0 && !brushing_ && !ImGui::IsAnyItemActive()) {
+    } else if (mode_ == 0 && gizmoAxis_ < 0 && !brushing_ && editOp_ == 0 && !ImGui::IsAnyItemActive()) {
         std::string now = c.layout.serialize();
         if (now != lastLayout_) {
             if (!skipNextChange_) {
@@ -940,6 +995,19 @@ FreeEditor::Result FreeEditor::update(GLFWwindow* win, float dt, Context& c, int
     (void)fbh;
     const bool inView = viewHovered_ && !layout_.dragging() && mx >= vr.x0 && mx <= vr.x1 && my >= vr.y0 && my <= vr.y1;
 
+    // formas: Tab entra/sai do modo de edição (vértices, arestas, faces)
+    if (kind_ == Shape && mode_ == 0 && !rmb && !io.WantTextInput && pressed(GLFW_KEY_TAB)) {
+        editMesh_ = !editMesh_;
+        selV_.clear(); selE_.clear(); selF_.clear();
+        editOp_ = 0;
+        status_ = editMesh_ ? "Edição da malha: 1 vértice, 2 aresta, 3 face; G move, S escala, E extruda, Ctrl+B bevel; Tab sai"
+                            : "Modo objeto";
+    }
+    if (kind_ != Shape) { editMesh_ = false; editOp_ = 0; }
+    if (editMesh_ && kind_ == Shape && mode_ == 0 && !paintMode_) {
+        Result er = shapeEditUpdate(win, c, inView, lmbPress, rmbPress, mx, my, pressed);
+        if (er != Result::None) res = er;
+    } else
     // gestos estilo Blender
     if (mode_ == 0) {
         bool g = pressed(GLFW_KEY_G), r = pressed(GLFW_KEY_R), sc = pressed(GLFW_KEY_S);
@@ -1031,7 +1099,8 @@ FreeEditor::Result FreeEditor::update(GLFWwindow* win, float dt, Context& c, int
             status_ = "Cancelado";
         }
     }
-    for (int k : {GLFW_KEY_G, GLFW_KEY_R, GLFW_KEY_S, GLFW_KEY_X, GLFW_KEY_Y, GLFW_KEY_Z, GLFW_KEY_ESCAPE, GLFW_KEY_DELETE, GLFW_KEY_F, GLFW_KEY_D})
+    for (int k : {GLFW_KEY_G, GLFW_KEY_R, GLFW_KEY_S, GLFW_KEY_X, GLFW_KEY_Y, GLFW_KEY_Z, GLFW_KEY_ESCAPE, GLFW_KEY_DELETE, GLFW_KEY_F, GLFW_KEY_D,
+                  GLFW_KEY_TAB, GLFW_KEY_E, GLFW_KEY_A, GLFW_KEY_B, GLFW_KEY_1, GLFW_KEY_2, GLFW_KEY_3})
         prevKey_[k] = keyDown(win, k);
     view = view_;
     proj = proj_;
@@ -1322,7 +1391,7 @@ bool toolButton(const char* id, const char* label, float h, ImU32 tint, int icon
     std::string iconId = id;
     if (icon == 5) iconId = "parar";
     if (unsigned tex = toolIcon(iconId)) {
-        float is = s * (hov ? 1.36f : 1.26f);
+        float is = s * (hov ? 1.06f : 0.98f);
         dl->AddImage((ImTextureID)(intptr_t)tex, ImVec2(c.x - is * 0.5f, c.y - is * 0.5f), ImVec2(c.x + is * 0.5f, c.y + is * 0.5f));
         icon = -1;
     }
@@ -1465,20 +1534,72 @@ void FreeEditor::drawToolbar(Context& c, Result& res, float W, float h) {
     ImGui::SameLine(0, 30);
     if (toolButton("jogar", playing_ ? "Parar (Esc)" : "Jogar", bh, playing_ ? IM_COL32(230, 80, 70, 255) : IM_COL32(90, 220, 90, 255), playing_ ? 5 : 3))
         res = Result::Play;
+    ImGui::SameLine(0, 14);
+    { // barra separando as formas
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y + bh * 0.12f), ImVec2(p.x, p.y + bh * 0.88f), IM_COL32(255, 255, 255, 60), 1.5f);
+        ImGui::Dummy(ImVec2(10, bh));
+    }
+    shapeToolbar(c, res, bh);
     ImGui::SameLine(0, 30);
     ImGui::SetCursorPosY((h - ImGui::GetFrameHeight()) * 0.5f);
     ImGui::TextDisabled("Cenário");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(170);
     if (ImGui::BeginCombo("##cena", sceneName(c.sceneId))) {
-        for (int i = 0; i < SceneCount; ++i)
+        for (int i = 0; i < sceneCount(); ++i) {
+            if (i == SceneCount) ImGui::Separator();
             if (ImGui::Selectable(sceneName(i), i == c.sceneId) && i != c.sceneId) {
                 if (dirty_) save();
                 sceneTarget_ = i;
                 kind_ = None;
                 res = Result::ChangeScene;
             }
+        }
         ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("+ Nova cena")) ImGui::OpenPopup("##novacena");
+    if (c.sceneId >= SceneCount) {
+        ImGui::SameLine();
+        if (ImGui::Button("Apagar cena")) ImGui::OpenPopup("##apagarcena");
+    }
+    if (ImGui::BeginPopup("##novacena")) {
+        ImGui::TextUnformatted("Nome da cena nova (chão liso e vazio)");
+        ImGui::SetNextItemWidth(220);
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        bool go = ImGui::InputText("##nome", newSceneName_, sizeof newSceneName_, ImGuiInputTextFlags_EnterReturnsTrue);
+        go |= ImGui::Button("Criar");
+        ImGui::SameLine();
+        if (ImGui::Button("Cancelar")) ImGui::CloseCurrentPopup();
+        if (go && newSceneName_[0]) {
+            if (dirty_) save();
+            sceneTarget_ = addUserScene(newSceneName_);
+            kind_ = None;
+            res = Result::ChangeScene;
+            status_ = std::string("Cena criada: ") + newSceneName_ + " (salve para guardar o que pôr nela)";
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+    if (ImGui::BeginPopup("##apagarcena")) {
+        ImGui::Text("Apagar a cena \"%s\" e os arquivos dela?", sceneName(c.sceneId));
+        ImGui::TextDisabled("Não dá para desfazer.");
+        if (ImGui::Button("Apagar")) {
+            const int id = c.sceneId;
+            if (removeUserScene(id)) {
+                deletedScene_ = id;
+                sceneTarget_ = SceneTest;
+                kind_ = None;
+                dirty_ = false;
+                res = Result::ChangeScene;
+                status_ = "Cena apagada";
+            }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancelar")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
     }
     ImGui::End();
     ImGui::PopStyleVar();
@@ -1676,6 +1797,8 @@ void FreeEditor::drawDetails(Context& c, Result& res, const Rect& r) {
                 ImGui::SameLine();
                 if (ImGui::Button("Remover (Delete)") && removeSelected(c)) res = Result::Rebuild;
             }
+        } else if (kind_ == Shape) {
+            shapeDetails(c, edited, finished);
         } else if (kind_ == Light) {
             LightPlace& li = c.layout.lights[idx_];
             if (section("Luz")) {
@@ -1822,6 +1945,10 @@ void FreeEditor::drawOutliner(Context& c, const Rect& r) {
         for (size_t i = 0; i < c.layout.cloths.size(); ++i) item(ClothSel, (int)i, "Tecido " + std::to_string(i + 1));
         for (size_t i = 0; i < c.layout.spawns.size(); ++i) item(Spawn, (int)i, "Inimigo " + std::to_string(i + 1));
         for (size_t i = 0; i < c.gunNames.size(); ++i) item(Gun, (int)i, "Arma: " + c.gunNames[i]);
+        ImGui::TreePop();
+    }
+    if (!c.layout.shapes.empty() && ImGui::TreeNodeEx("Formas", ImGuiTreeNodeFlags_DefaultOpen)) {
+        for (size_t i = 0; i < c.layout.shapes.size(); ++i) item(Shape, (int)i, c.layout.shapes[i].name);
         ImGui::TreePop();
     }
     if (!c.layout.lights.empty() && ImGui::TreeNodeEx("Luzes", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -2227,6 +2354,7 @@ FreeEditor::Result FreeEditor::drawUi(Context& c, const glm::mat4& vp, int, int)
                 }
         }
     }
+    shapeEditOverlay(dl, c);
     // soltar um modelo do navegador na vista
     if (ImGui::BeginDragDropTarget()) {
         glm::vec3 at;
@@ -2254,6 +2382,7 @@ FreeEditor::Result FreeEditor::drawUi(Context& c, const glm::mat4& vp, int, int)
     else drawDetails(c, res, left);
     drawOutliner(c, right);
     drawContent(c, res, bottom);
+    shapeSideMenu(c);
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(3);
     return res;

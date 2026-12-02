@@ -31,3 +31,4 @@ tools/mocap/cert/
 editor_*.ini
 assets/casa.glb
 assets/container.glb
+__pycache__/

@@ -30,6 +30,7 @@ GunOffset* field(GunTuning& t, const std::string& key) {
 
 void parse(std::istream& in) {
     table().clear();
+    armAimCfg() = ArmAimCfg();
     std::string line, section;
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#' || line[0] == ';') continue;
@@ -41,6 +42,14 @@ void parse(std::istream& in) {
         if (eq == std::string::npos || section.empty()) continue;
         std::string key = line.substr(0, eq);
         while (!key.empty() && key.back() == ' ') key.pop_back();
+        if (section == "braco") { // arm = ombro(2) cotovelo(2) pulso(3) dedos polegar esticar
+            if (key != "arm") continue;
+            ArmAimCfg& c = armAimCfg();
+            std::istringstream v(line.substr(eq + 1));
+            v >> c.shoulder.x >> c.shoulder.y >> c.elbow.x >> c.elbow.y >> c.wrist.x >> c.wrist.y >> c.wrist.z >> c.fingers >>
+                c.thumb >> c.stretch;
+            continue;
+        }
         if (key.rfind("sway", 0) == 0 && key.size() == 5) { // swayN = ligado ponto deslocamento firmeza amortecimento força máx
             int sl = key[4] - '0';
             if (sl < 0 || sl >= kSlotCount) continue;
@@ -59,6 +68,11 @@ void parse(std::istream& in) {
 }
 
 } // namespace
+
+ArmAimCfg& armAimCfg() {
+    static ArmAimCfg c;
+    return c;
+}
 
 GunTuning& gunTuning(const GunDef& d) { return table()[d.name]; }
 
@@ -107,5 +121,10 @@ bool saveGunTuning(const std::string& path) {
             f << buf;
         }
     }
+    const ArmAimCfg& c = armAimCfg();
+    char buf[200];
+    std::snprintf(buf, sizeof(buf), "\n[braco]\narm = %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.2f %.2f %.1f\n", c.shoulder.x,
+                  c.shoulder.y, c.elbow.x, c.elbow.y, c.wrist.x, c.wrist.y, c.wrist.z, c.fingers, c.thumb, c.stretch);
+    f << buf;
     return (bool)f;
 }

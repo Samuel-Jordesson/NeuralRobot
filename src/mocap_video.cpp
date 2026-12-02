@@ -2,6 +2,7 @@
 
 #include "aim_ik.h"
 #include "anim_editor.h"
+#include "foot_ik.h"
 
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -283,8 +284,56 @@ bool bakeVideoMocap(const Skeleton& sk, const std::string& in, const std::string
     AnimClip clip;
     clip.linear = true;
     clip.loop = true;
-    for (const VFrame& f : frames) {
-        Pose p = solveFrame(sk, f, seated);
+    // 1) poses cruas (o pé mais baixo já encosta no chão em cada quadro)
+    std::vector<Pose> poses;
+    for (const VFrame& f : frames) poses.push_back(solveFrame(sk, f, seated));
+    // 2) pé apoiado: perto do chão e quase parado -> fica preso onde pisou (sem patinar nem flutuar).
+    //    Cada apoio prende o tornozelo no ponto médio do trecho, encostado no chão; entra e sai suave.
+    int planted = 0;
+    if (!seated && poses.size() > 3) {
+        const size_t n = poses.size();
+        for (int side = 0; side < 2; ++side) {
+            const int fb = side == 0 ? FOOT_L : FOOT_R;
+            std::vector<glm::vec3> A(n);
+            std::vector<float> low(n);
+            for (size_t i = 0; i < n; ++i) {
+                glm::mat4 G[BONE_COUNT];
+                computeGlobals(sk, poses[i], G);
+                A[i] = glm::vec3(G[fb][3]);
+                low[i] = std::min(G[fb][3].y, (G[fb] * glm::vec4(sk.tail[fb] - sk.joint[fb], 1.0f)).y);
+            }
+            std::vector<char> c(n, 0);
+            for (size_t i = 0; i < n; ++i) {
+                const size_t a = i > 0 ? i - 1 : i, b = i + 1 < n ? i + 1 : i;
+                const float dt = std::max(1e-3f, frames[b].t - frames[a].t);
+                const float sp = glm::length(glm::vec2(A[b].x - A[a].x, A[b].z - A[a].z)) / dt;
+                c[i] = low[i] < 0.045f && sp < 0.5f;
+            }
+            // tira apoios curtinhos (ruído) e buracos curtinhos
+            for (size_t i = 1; i + 1 < n; ++i) if (!c[i] && c[i - 1] && c[i + 1]) c[i] = 1;
+            for (size_t i = 0; i < n;) {
+                if (!c[i]) { ++i; continue; }
+                size_t j = i;
+                while (j < n && c[j]) ++j;
+                if (j - i >= 3) {
+                    glm::vec3 m(0.0f);
+                    for (size_t k = i; k < j; ++k) m += A[k];
+                    m /= (float)(j - i);
+                    for (size_t k = i; k < j; ++k) {
+                        // altura: tornozelo na altura de repouso (pé no chão) se estava perto dela
+                        glm::vec3 tgt(m.x, A[k].y - low[k], m.z); // ponto mais baixo do pé encostado no chão
+                        float ramp = std::min({1.0f, (k - i + 1) / 3.0f, (j - k) / 3.0f});
+                        legTo(sk, poses[k], side, tgt, ramp);
+                    }
+                    ++planted;
+                }
+                i = j;
+            }
+        }
+    }
+    for (size_t fi = 0; fi < frames.size(); ++fi) {
+        const VFrame& f = frames[fi];
+        Pose p = poses[fi];
         applyFixes(sk, p, fixes, f.t);
         // quaternions vizinhos no mesmo hemisfério (o slerp entre chaves não dá a volta longa)
         for (int b = 0; b < BONE_COUNT; ++b) {
@@ -299,8 +348,8 @@ bool bakeVideoMocap(const Skeleton& sk, const std::string& in, const std::string
     glm::mat4 G[BONE_COUNT];
     computeGlobals(sk, clip.sample(0.0f), G);
     char buf[200];
-    std::snprintf(buf, sizeof(buf), "%zu quadros, %.2f s, %zu ajustes -> %s (quadril a %.2f m do chão)", frames.size(),
-                  clip.length, fixes.size(), outAnim.c_str(), G[HIPS][3].y);
+    std::snprintf(buf, sizeof(buf), "%zu quadros, %.2f s, %zu ajustes, %d apoios de pé -> %s (quadril a %.2f m do chão)", frames.size(),
+                  clip.length, fixes.size(), planted, outAnim.c_str(), G[HIPS][3].y);
     msg = buf;
     return true;
 }

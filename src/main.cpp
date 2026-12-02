@@ -1,5 +1,7 @@
 #include <GL/glew.h>
+#include <glm/gtx/quaternion.hpp>
 #include <GLFW/glfw3.h>
+#include <glm/gtx/quaternion.hpp>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
@@ -268,6 +270,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Falha ao iniciar GLFW\n");
         return 1;
     }
+    {   // controles: base de mapeamentos do SDL atualizada (DualSense/PS5, DualShock 4, Xbox, 8BitDo, Switch...)
+        std::ifstream db(std::string(GA_ROOT) + "/gamecontrollerdb.txt");
+        if (db) {
+            std::string txt((std::istreambuf_iterator<char>(db)), std::istreambuf_iterator<char>());
+            if (!glfwUpdateGamepadMappings(txt.c_str())) std::fprintf(stderr, "[controle] mapeamentos não carregados\n");
+        }
+    }
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
@@ -350,7 +359,7 @@ int main(int argc, char** argv) {
 
     // cenário: no editor o escolhido no menu (ou --scene); a versão final é sempre a oficial
 #if GA_EDITOR
-    const int startScene = std::clamp(args.scene >= 0 ? args.scene : gfx.scene, 0, SceneCount - 1);
+    int startScene = std::max(0, args.scene >= 0 ? args.scene : gfx.scene);
 #else
     const int startScene = SceneCasa; // jogo final: casa velha + depósito de containers
 #endif
@@ -375,6 +384,25 @@ int main(int argc, char** argv) {
     coat.load(root, skeleton);
     // manequins (boneco parado vestindo casaco/chapéu): com E a peça passa para o jogador e volta
     bool wearCoat = true, wearHat = true;
+    // braço robótico (manequim tipo 2): troca o braço direito, mira esticando e dispara raios
+    CharacterModel armModel;
+    bool armOk = false, wearArm = false;
+    int armShots = 0;                 // raios que ainda aguenta; no fim se desfaz
+    float armAimW = 0.0f, armKick = 0.0f;
+    glm::mat4 armSkin[BONE_COUNT];
+    const int kArmShots = 12;
+    const int armMask = (1 << UARM_R) | (1 << FARM_R) | (1 << HAND_R) | (1 << FING1_R) | (1 << FING2_R) |
+                        (1 << FING3_R) | (1 << THUMB_R);
+    {
+        CharacterModel::LoadOptions ao;
+        ao.groundAtZero = false;
+        ao.boneMap = [&skeleton](const std::string& n) {
+            for (int b = 0; b < BONE_COUNT; ++b)
+                if (skeleton.name[b] && n == skeleton.name[b]) return b;
+            return (int)HAND_R;
+        };
+        armOk = armModel.load(root + "/assets/braco/braco.glb", nullptr, ao);
+    }
     glm::mat4 manSkin[BONE_COUNT];
     {
         Animator ma(skeleton);
@@ -396,8 +424,87 @@ int main(int argc, char** argv) {
                 coat.addCoat(sc, mm, manSkin, a.hide);
             }
             if (kind == 1 && !wearHat) coat.addHat(sc, mm, manSkin);
+            if (kind == 2 && !wearArm && armOk) {
+                sc.actors.push_back({&armModel, mm, manSkin});
+                a.hide |= armMask;
+            }
             sc.actors.push_back(a);
         }
+    };
+    // pose do braço robótico (mirando com peso aimW): endireita, aponta, estica e aplica os ajustes
+    // do editor (Editar arma > Braço). Saída: pulso e direção do braço (espaço do modelo).
+    auto poseRoboArm = [&](Pose& pose, glm::mat4* globals, glm::mat4* skin, const glm::mat4& charModel,
+                           const glm::vec3& aimPoint, float armAimW, glm::vec3& wrOut, glm::vec3& dirOut) {
+        const ArmAimCfg& cf = armAimCfg();
+        setFingerCurl(skeleton, pose, 1, glm::mix(0.5f, cf.fingers, armAimW), glm::mix(0.45f, cf.thumb, armAimW));
+        computeGlobals(skeleton, pose, globals);
+        computeSkinMatrices(skeleton, globals, skin);
+        for (int b = 0; b < BONE_COUNT; ++b) armSkin[b] = skin[b];
+        glm::mat4 inv = glm::inverse(charModel);
+        glm::vec3 sh = glm::vec3(globals[UARM_R][3]), el = glm::vec3(globals[FARM_R][3]), wr = glm::vec3(globals[HAND_R][3]);
+        const int lower[] = {FARM_R, HAND_R, FING1_R, FING2_R, FING3_R, THUMB_R};
+        const int all[] = {UARM_R, FARM_R, HAND_R, FING1_R, FING2_R, FING3_R, THUMB_R};
+        const int hand[] = {HAND_R, FING1_R, FING2_R, FING3_R, THUMB_R};
+        auto about = [](const glm::vec3& c, const glm::quat& q) {
+            return glm::translate(glm::mat4(1.0f), c) * glm::mat4_cast(q) * glm::translate(glm::mat4(1.0f), -c);
+        };
+        auto pt = [](const glm::mat4& m, const glm::vec3& v) { return glm::vec3(m * glm::vec4(v, 1.0f)); };
+        glm::vec3 dir = glm::normalize(wr - sh);
+        if (armAimW > 0.001f) {
+            float w = glm::smoothstep(0.0f, 1.0f, armAimW);
+            const glm::quat I(1, 0, 0, 0);
+            // 1) cotovelo reto
+            glm::mat4 t1 = about(el, glm::slerp(I, glm::rotation(glm::normalize(wr - el), glm::normalize(el - sh)), w));
+            for (int b : lower) armSkin[b] = t1 * armSkin[b];
+            wr = pt(t1, wr);
+            // 2) o braço inteiro aponta para a mira
+            glm::vec3 tgt = pt(inv, aimPoint);
+            glm::mat4 t2 = about(sh, glm::slerp(I, glm::rotation(glm::normalize(wr - sh), glm::normalize(tgt - sh)), w));
+            for (int b : all) armSkin[b] = t2 * armSkin[b];
+            wr = pt(t2, wr);
+            el = pt(t2, el);
+            dir = glm::normalize(wr - sh);
+            // 3) estica (mais um pouco no tranco do tiro)
+            float k = 1.0f + (cf.stretch * 0.01f + 0.25f * armKick) * w;
+            glm::mat4 st = glm::translate(glm::mat4(1.0f), sh) *
+                           glm::mat4(glm::mat3(1.0f) + (k - 1.0f) * glm::outerProduct(dir, dir)) *
+                           glm::translate(glm::mat4(1.0f), -sh);
+            glm::vec3 wr2 = pt(st, wr);
+            armSkin[UARM_R] = st * armSkin[UARM_R];
+            armSkin[FARM_R] = st * armSkin[FARM_R];
+            for (int b : hand) armSkin[b] = glm::translate(glm::mat4(1.0f), wr2 - wr) * armSkin[b];
+            wr = wr2;
+            el = pt(st, el);
+            // eixos do braço: up = cima (perpendicular ao braço), side = gira para cima
+            glm::vec3 up = glm::vec3(0, 1, 0) - dir * dir.y;
+            up = glm::length(up) > 1e-3f ? glm::normalize(up) : glm::vec3(0, 0, 1);
+            glm::vec3 side = glm::normalize(glm::cross(dir, up));
+            auto rot = [&](float deg, const glm::vec3& ax) { return glm::angleAxis(glm::radians(deg) * w, ax); };
+            // 4) ombro: sobe/desce e esquerda/direita
+            glm::mat4 t4 = about(sh, rot(cf.shoulder.y, up) * rot(cf.shoulder.x, side));
+            for (int b : all) armSkin[b] = t4 * armSkin[b];
+            el = pt(t4, el); wr = pt(t4, wr);
+            // 5) cotovelo: dobra para cima/baixo e para os lados
+            glm::vec3 fd = glm::normalize(wr - el);
+            glm::vec3 up2 = glm::normalize(glm::cross(side, fd)), side2 = glm::normalize(glm::cross(fd, up2));
+            glm::mat4 t5 = about(el, rot(cf.elbow.y, up2) * rot(cf.elbow.x, side2));
+            for (int b : lower) armSkin[b] = t5 * armSkin[b];
+            wr = pt(t5, wr);
+            fd = glm::normalize(wr - el);
+            up2 = glm::normalize(glm::cross(side2, fd)); side2 = glm::normalize(glm::cross(fd, up2));
+            // 6) mão: levanta no pulso (ângulo do editor), vira para os lados e gira
+            glm::vec3 tip = pt(armSkin[FING1_R], skeleton.bindJoint[FING1_R]);
+            glm::vec3 hd = glm::normalize(tip - wr);
+            float a = glm::radians(cf.wrist.x);
+            glm::vec3 want = glm::normalize(fd * std::cos(a) + up2 * std::sin(a));
+            glm::quat qh = glm::angleAxis(glm::radians(cf.wrist.z) * w, want) * rot(cf.wrist.y, up2) *
+                           glm::slerp(I, glm::rotation(hd, want), w);
+            glm::mat4 t6 = about(wr, qh);
+            for (int b : hand) armSkin[b] = t6 * armSkin[b];
+            dir = fd;
+        }
+        wrOut = wr;
+        dirOut = dir;
     };
     Squad squad;
     Weapon enemyFx; // tiros dos soldados
@@ -418,7 +525,7 @@ int main(int argc, char** argv) {
     loadMixamoClip(root + "/animation-teste/Crouched Sneaking Right.fbx", skeleton, coverLow[1]);
     // parkour: pulo correndo (Running Jump) e salto por cima de obstáculos (Jumping)
     MocapClip runJumpClip, vaultClip;
-    loadMixamoClip(root + "/animation-teste/parkur/Running Jump.fbx", skeleton, runJumpClip);
+    loadMixamoClip(root + "/animation-teste/Jump.fbx", skeleton, runJumpClip);
     loadMixamoClip(root + "/animation-teste/parkur/Jumping.fbx", skeleton, vaultClip);
     MocapClip punchClip; // luta sem arma: segura o inimigo com a esquerda e soca com a direita
     loadMixamoClip(root + "/animation-teste/luta/seg.fbx", skeleton, punchClip);
@@ -427,15 +534,36 @@ int main(int argc, char** argv) {
     // pulo correndo: quem sobe é a física, então o clipe fica com o pé mais baixo sempre na altura
     // do chão do modelo (mantém o agachar da saída e da chegada, tira a subida)
     if (runJumpClip.valid()) {
+        // no chão (antes do impulso / depois da aterrissagem): pé mais baixo no chão.
+        // no ar: tira do quadril só o arco (parábola do clipe), quem faz o arco é a física;
+        // assim o quadril segue o voo e são as pernas que encolhem para cima, como nos jogos
         const float ankle = skeleton.joint[FOOT_L].y;
-        for (Pose& p : runJumpClip.frames) {
+        const float fTake = 1.5f, fLand = 19.5f; // iguais a kRunJumpTakeoff / kRunJumpLand
+        int n = (int)runJumpClip.frames.size();
+        std::vector<float> hipY(n), corr(n);
+        for (int i = 0; i < n; ++i) {
             glm::mat4 g[BONE_COUNT];
-            computeGlobals(skeleton, p, g);
-            p.rootOffset.y -= std::max(0.0f, std::min(g[FOOT_L][3].y, g[FOOT_R][3].y) - ankle);
+            computeGlobals(skeleton, runJumpClip.frames[i], g);
+            hipY[i] = g[HIPS][3].y;
+            corr[i] = std::max(0.0f, std::min(g[FOOT_L][3].y, g[FOOT_R][3].y) - ankle);
+        }
+        auto at = [&](const std::vector<float>& v, float f) {
+            int a = std::clamp((int)f, 0, n - 1), b = std::min(a + 1, n - 1);
+            return glm::mix(v[a], v[b], f - (float)a);
+        };
+        float h0 = at(hipY, fTake) - at(corr, fTake), h1 = at(hipY, fLand) - at(corr, fLand);
+        float peak = *std::max_element(hipY.begin(), hipY.end());
+        for (int i = 0; i < n; ++i) {
+            float f = (float)i;
+            if (f <= fTake || f >= fLand) { runJumpClip.frames[i].rootOffset.y -= corr[i]; continue; }
+            float u = (f - fTake) / (fLand - fTake);
+            float base = glm::mix(h0, h1, u) + 4.0f * u * (1.0f - u) * (peak - 0.5f * (h0 + h1));
+            float off = hipY[i] - base; // quanto o quadril foge do arco (encolher/esticar)
+            runJumpClip.frames[i].rootOffset.y += (glm::mix(h0, h1, u) + off) - hipY[i];
         }
     }
     // quadros do clipe: pé sai do chão / volta ao chão (medidos no arquivo)
-    const float kRunJumpTakeoff = 3.0f, kRunJumpLand = 17.5f; // Running Jump (27 quadros)
+    const float kRunJumpTakeoff = 1.5f, kRunJumpLand = 19.5f; // Jump.fbx (31 quadros)
     const float kVaultTakeoff = 10.5f;                         // Jumping (35 quadros)
     // entrar/sair da cobertura (tocam uma vez): [0] = em pé, [1] = agachado
     MocapClip coverIn[2], coverOut[2];
@@ -499,6 +627,32 @@ int main(int argc, char** argv) {
     glm::mat4 globals[BONE_COUNT], skin[BONE_COUNT];
     glm::mat4 animGlobals[BONE_COUNT], animSkin[BONE_COUNT]; // editor de animação
     AnimEditor animEdit;
+    // editor de animação no estúdio: só o boneco (e o objeto), chão escuro e grade
+    World studioWorld;
+    auto toStudio = [&](RenderScene& st) {
+        const glm::vec3 c = glm::vec3(animEdit.stageMatrix()[3]);
+        studioWorld.groundY = c.y;
+        st.world = &studioWorld;
+        st.studio = true;
+        st.studioCenter = c;
+        st.props.clear();
+        st.cloths.clear();
+        st.actors.clear();
+        st.lights.clear();
+        st.stains.clear();
+        st.ripples.clear();
+        st.pushers.clear();
+        st.terrain = nullptr;
+        st.paint = nullptr;
+        st.vista = false;
+        st.weapon = st.enemyWeapon = nullptr;
+        st.panels.clear();
+        st.panels.push_back({glm::translate(glm::mat4(1.0f), c - glm::vec3(0.0f, 0.05f, 0.0f)) *
+                         glm::scale(glm::mat4(1.0f), glm::vec3(600.0f, 0.1f, 600.0f)),
+                     glm::vec3(0.035f, 0.036f, 0.04f), 3, ""});
+        if (coat.ok() && wearCoat) coat.addCoat(st, st.characterModel, st.bones, st.characterHide);
+        if (coat.ok() && wearHat) coat.addHat(st, st.characterModel, st.bones);
+    };
     RenderScene scene;
     scene.world = &world;
     scene.character = &character;
@@ -508,26 +662,55 @@ int main(int argc, char** argv) {
 
     // Layout de cada cenário (editor livre): de fábrica + o salvo em levels/; a versão final usa o
     // layout oficial embutido no executável.
-    LevelLayout layouts[SceneCount];
+#if GA_EDITOR
+    loadUserScenes(root);
+#endif
+    std::vector<LevelLayout> layouts(sceneCount());
     defaultTestLayout(layouts[SceneTest]);
     defaultOfficialLayout(layouts[SceneOfficial]);
 #if GA_EDITOR
-    for (int i = 0; i < SceneCount; ++i)
+    for (int i = 0; i < sceneCount(); ++i)
         if (layouts[i].load(root + "/" + sceneFile(i))) std::printf("[cenario] layout carregado de %s\n", sceneFile(i));
 #else
     layouts[SceneCasa].parse(kBakedOfficialLevel);
 #endif
 
     // Monta um cenário: mundo (colisões), objetos, área de combate, armas e o jogador no começo.
+    // formas do editor (cubo, esfera, pirâmide): malha refeita quando muda
+    std::vector<std::unique_ptr<CharacterModel>> shapeModels;
+    std::vector<std::string> shapeKeys;
+    auto shapeProps = [&](const LevelLayout& L, std::vector<RenderScene::Prop>& out) {
+        if (shapeModels.size() < L.shapes.size()) { shapeModels.resize(L.shapes.size()); shapeKeys.resize(L.shapes.size()); }
+        for (size_t i = 0; i < L.shapes.size(); ++i) {
+            const ShapePlace& sp = L.shapes[i];
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "%.3f %.3f %.3f %.2f %.2f %d|", sp.color.r, sp.color.g, sp.color.b, sp.rough, sp.metal, sp.smooth ? 1 : 0);
+            std::string key = buf + sp.mesh.serialize();
+            if (!shapeModels[i]) shapeModels[i] = std::make_unique<CharacterModel>();
+            if (shapeKeys[i] != key) {
+                std::vector<glm::vec3> p, n;
+                std::vector<glm::vec2> uv;
+                std::vector<unsigned> idx;
+                sp.mesh.triangulate(p, n, uv, idx, sp.smooth);
+                shapeModels[i]->buildMesh(p, n, uv, idx, sp.color, sp.rough, sp.metal);
+                shapeKeys[i] = key;
+            }
+            out.push_back({shapeModels[i].get(), sp.matrix()});
+        }
+    };
     auto setupScene = [&](int id) {
         if (id == SceneOfficial && !official.load(root, layouts[SceneOfficial])) {
             std::fprintf(stderr, "[cenario] falha ao carregar o cenario oficial; usando o de teste\n");
             id = SceneTest;
         }
+        if (id < 0 || id >= (int)layouts.size()) id = SceneTest;
         sceneId = id;
         LevelLayout& L = layouts[id];
         scene.props.clear();
-        if (id == SceneTest) {
+        if (id >= SceneCount) {
+            tables.clear();
+            arena = buildEmptyScene(world, L);
+        } else if (id == SceneTest) {
             // mapa de blocos, arena com porta e soldados (russian_soldier.glb) com AK-47, mesas com armas
             arena = buildTestScene(world, L, tables);
             for (const Table& t : tables) scene.props.push_back({&tableMesh, t.model()});
@@ -538,6 +721,15 @@ int main(int argc, char** argv) {
                 if (i >= 0 && i < (int)world.boxes.size() && !world.boxes[i].hidden) { world.boxes[i].min = b.first; world.boxes[i].max = b.second; }
         }
         assets.build(world, scene.props, L); // objetos arrastados do navegador de conteúdo
+        for (const ShapePlace& sp : L.shapes) { // formas do editor: colisão pela caixa (já no mundo)
+            if (!sp.collide || sp.mesh.v.empty()) continue;
+            const glm::mat4 M = sp.matrix();
+            glm::vec3 lo(1e9f), hi(-1e9f);
+            for (const glm::vec3& v : sp.mesh.v) { glm::vec3 w = glm::vec3(M * glm::vec4(v, 1.0f)); lo = glm::min(lo, w); hi = glm::max(hi, w); }
+            Box b{lo, hi, sp.color};
+            b.hidden = true;
+            world.boxes.push_back(b);
+        }
         // tecidos: cada um começa de novo na posição do layout
         for (auto& cl : cloths) cl->release();
         cloths.clear();
@@ -596,9 +788,11 @@ int main(int argc, char** argv) {
             }
             loadout.items.push_back(it);
         }
-        squad.init(&soldierAssets, defs[1], arena.spawns, arena.spawnYaw);
+        squad.init(&soldierAssets, defs[1], arena.spawns, arena.spawnYaw, arena.targets);
         wearCoat = wearHat = true; // sem manequim no cenário, o jogador já usa
-        for (const auto& mk : arena.mannequins) (mk.second == 0 ? wearCoat : wearHat) = false;
+        for (const auto& mk : arena.mannequins)
+            if (mk.second < 2) (mk.second == 0 ? wearCoat : wearHat) = false;
+        wearArm = false;
         coat.resetSim();
         robots.init(robotOk ? &robotAssets : nullptr, arena.robots);
         handling = GunHandling();
@@ -868,6 +1062,7 @@ int main(int argc, char** argv) {
         }
         scene.characterModel = model;
         scene.characterPos = args.pos;
+        scene.pushers.assign(1, glm::vec4(args.pos, 0.6f));
         sceneGuns(gunMats);
         // --npc T: simula os soldados por T segundos com o jogador parado em --pos
         for (float t = 0.0f; t < args.npcTime; t += 1.0f / 60.0f) {
@@ -913,6 +1108,19 @@ int main(int argc, char** argv) {
             }
             if (wearCoat) coat.addCoat(scene, model, skin, scene.characterHide);
             if (wearHat) coat.addHat(scene, model, skin);
+            if (std::getenv("GA_ARM") && armOk) { // depuração: GA_ARM=1 parado, GA_ARM=2 mirando para a frente
+                Pose rp = animator.pose();
+                glm::vec3 wr, dir;
+                poseRoboArm(rp, globals, skin, model, glm::vec3(model * glm::vec4(0.0f, 1.5f, 12.0f, 1.0f)),
+                            std::getenv("GA_ARM")[0] >= '2' ? 1.0f : 0.0f, wr, dir);
+                scene.actors.push_back({&armModel, model, armSkin});
+                scene.characterHide |= armMask;
+                if (std::getenv("GA_ARM")[0] == '3') { // depuração: raio
+                    glm::vec3 f = glm::vec3(model * glm::vec4(wr + dir * 0.13f, 1.0f));
+                    weapon.beams.clear();
+                    weapon.beams.push_back({f, f + glm::normalize(glm::vec3(model * glm::vec4(dir, 0.0f))) * 12.0f, 0.05f});
+                }
+            }
             dressMannequins(scene, 1.0f / 60.0f, world);
         }
         arena.door.addPanels(scene.panels);
@@ -1142,12 +1350,12 @@ int main(int argc, char** argv) {
     CoverFace coverF;
     float coverCrouch = 0.0f, coverPeek = 0.0f, peekSide = 1.0f, peekEdge = 0.0f;
     float coverAnimW = 0.0f, coverPhase = 0.0f; // peso e fase do clipe de cobertura
-    struct GunSway { glm::vec3 q{0.0f}, qPrev{0.0f}, pivot{0.0f}, prevPivot{0.0f}; bool init = false, on = false; };
+    struct GunSway { glm::vec3 off{0.0f}, vel{0.0f}, pivot{0.0f}, prevPivot{0.0f}, pvS{0.0f}, pvSPrev{0.0f}; bool init = false, on = false; };
     std::vector<GunSway> gunSway; // balanço das armas guardadas no corpo
-    // Armas guardadas no corpo (Editar arma > Nas costas/Na cintura > Balanço): pendurada pelo ponto de fixação,
-    // o centro da arma é uma partícula livre no mundo (Verlet). Quando o corpo se mexe o ponto vai junto e o
-    // centro fica para trás pela inércia; uma mola leva de volta para o lugar (encostada nas costas) e a arma não
-    // entra no corpo. A arma gira em volta do ponto para apontar para onde o centro está.
+    // Armas guardadas no corpo (Editar arma > Nas costas/Na cintura > Balanço): pendurada pelo ponto de fixação.
+    // O centro da arma tem um deslocamento (mola amortecida) em relação ao lugar de descanso; a aceleração do
+    // ponto de fixação (suavizada, sem o tremor dos passos) empurra a massa para trás pela inércia. Integração
+    // em subpassos com amortecimento implícito: estável com qualquer dt, sem tremedeira.
     auto applySway = [&](std::vector<glm::mat4>& mats, float dt, const glm::mat4& charModel) {
         if (gunSway.size() != loadout.items.size()) gunSway.assign(loadout.items.size(), GunSway());
         const glm::vec3 fwd = glm::normalize(glm::vec3(charModel[2].x, 0.0f, charModel[2].z)); // frente do personagem
@@ -1165,48 +1373,44 @@ int main(int argc, char** argv) {
             pivot += glm::normalize(muz - grip) * (c.along * 0.01f);
             g.pivot = pivot;
             g.on = c.on;
-            // centro da arma (massa) e onde ele fica parado
             const glm::vec3 rest = (muz + stock) * 0.5f;
-            float L = glm::length(rest - pivot);
+            const float L = glm::length(rest - pivot);
             if (!c.on || L < 0.03f) { g.init = false; continue; }
-            const float h = std::min(dt, 1.0f / 30.0f);
-            if (!g.init || glm::length(pivot - g.prevPivot) > 1.0f) { g.q = g.qPrev = rest; g.prevPivot = pivot; g.init = true; }
-            // 'presa' (solta < 1): parte do movimento do corpo arrasta a massa junto
-            const glm::vec3 carry = (pivot - g.prevPivot) * (1.0f - c.force);
-            g.q += carry;
-            g.qPrev += carry;
+            const float h = std::min(dt, 1.0f / 20.0f);
+            if (!g.init || glm::length(pivot - g.prevPivot) > 1.0f) {
+                g = GunSway(); g.pivot = pivot; g.on = true; g.prevPivot = pivot; g.init = true;
+            }
+            // velocidade do ponto suavizada (tira o tremor de alta frequência dos passos) -> aceleração
+            const glm::vec3 pv = (pivot - g.prevPivot) / h;
             g.prevPivot = pivot;
-            const int steps = 4;
+            g.pvSPrev = g.pvS;
+            g.pvS += (pv - g.pvS) * (1.0f - std::exp(-h * 10.0f));
+            glm::vec3 accP = (g.pvS - g.pvSPrev) / h;
+            const float aLen = glm::length(accP);
+            if (aLen > 40.0f) accP *= 40.0f / aLen;
+            const glm::vec3 axis = (rest - pivot) / L;
+            const float k = std::max(c.stiff, 1.0f);
+            const float damp = std::max(c.damp, 0.9f * std::sqrt(k)); // nunca muito pouco amortecido
+            const float maxOff = std::sin(glm::radians(c.maxDeg)) * L;
+            const int steps = std::max(1, (int)std::ceil(h / (1.0f / 240.0f)));
             const float hs = h / steps;
-            for (int k = 0; k < steps; ++k) {
-                glm::vec3 vel = (g.q - g.qPrev) / hs;
-                glm::vec3 acc = (rest - g.q) * c.stiff - vel * c.damp;
-                glm::vec3 nq = g.q + (g.q - g.qPrev) + acc * hs * hs;
-                g.qPrev = g.q;
-                g.q = nq;
-                // corda: distância fixa do ponto
-                glm::vec3 d = g.q - pivot;
-                float dl = glm::length(d);
-                if (dl > 1e-5f) g.q = pivot + d / dl * L;
-                // não entra no corpo: não passa da posição de descanso na direção da frente do personagem
-                float into = glm::dot(g.q - rest, fwd);
-                if (into > 0.0f) { g.q -= fwd * into; g.qPrev -= fwd * into * 0.5f; }
+            for (int s = 0; s < steps; ++s) {
+                glm::vec3 f = -g.off * k - accP * c.force;
+                g.vel = (g.vel + f * hs) / (1.0f + damp * hs);
+                g.vel -= axis * glm::dot(g.vel, axis); // só gira em volta do ponto
+                g.off += g.vel * hs;
+                g.off -= axis * glm::dot(g.off, axis);
+                float into = glm::dot(g.off, fwd); // não entra no corpo
+                if (into > 0.0f) { g.off -= fwd * into; float vi = glm::dot(g.vel, fwd); if (vi > 0.0f) g.vel -= fwd * vi; }
+                float ol = glm::length(g.off);
+                if (ol > maxOff) { glm::vec3 n = g.off / ol; g.off = n * maxOff; float vn = glm::dot(g.vel, n); if (vn > 0.0f) g.vel -= n * vn; }
             }
-            glm::vec3 a0 = glm::normalize(rest - pivot), a1 = glm::normalize(g.q - pivot);
-            float ang = std::acos(std::clamp(glm::dot(a0, a1), -1.0f, 1.0f));
-            const float maxA = glm::radians(c.maxDeg);
-            if (ang > maxA) { // limite: puxa a massa para dentro do ângulo
-                glm::vec3 ax = glm::normalize(glm::cross(a0, a1));
-                a1 = glm::angleAxis(maxA, ax) * a0;
-                g.q = pivot + a1 * L;
-                ang = maxA;
-            }
-            if (ang > 1e-4f) {
-                glm::vec3 ax = glm::cross(a0, a1);
-                if (glm::length(ax) > 1e-6f)
-                    mats[i] = glm::translate(glm::mat4(1.0f), pivot) * glm::rotate(glm::mat4(1.0f), ang, glm::normalize(ax)) *
-                              glm::translate(glm::mat4(1.0f), -pivot) * M;
-            }
+            glm::vec3 a1 = glm::normalize(axis * L + g.off);
+            float ang = std::acos(std::clamp(glm::dot(axis, a1), -1.0f, 1.0f));
+            glm::vec3 ax = glm::cross(axis, a1);
+            if (ang > 1e-4f && glm::length(ax) > 1e-6f)
+                mats[i] = glm::translate(glm::mat4(1.0f), pivot) * glm::rotate(glm::mat4(1.0f), ang, glm::normalize(ax)) *
+                          glm::translate(glm::mat4(1.0f), -pivot) * M;
         }
     };
     bool crouched = false, ctrlWas = false;      // agachado (Ctrl liga/desliga)
@@ -1284,7 +1488,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 3; ++i) {
             c.gunNames.push_back(defs[i]->name);
             c.gunFiles.push_back(defs[i]->file);
-            const GunItem& it = loadout.items[i];
+            const GunItem it = i < (int)loadout.items.size() ? loadout.items[i] : GunItem(); // editor do braço: sem armas
             c.gunPos.push_back(it.groundPos);
             c.gunYaw.push_back(it.groundYaw);
         }
@@ -1366,6 +1570,8 @@ int main(int argc, char** argv) {
             case GLFW_KEY_3: return padBtn(GLFW_GAMEPAD_BUTTON_DPAD_RIGHT);     // fuzil 2
             case GLFW_KEY_LEFT_SHIFT: return padBtn(GLFW_GAMEPAD_BUTTON_LEFT_THUMB); // L3: correr
             case GLFW_KEY_ENTER: return padBtn(GLFW_GAMEPAD_BUTTON_BACK);       // View / Share: pular a cena
+            case GLFW_KEY_K: return padBtn(GLFW_GAMEPAD_BUTTON_Y);              // Y / triângulo: agarrar e socar
+            case GLFW_KEY_LEFT_CONTROL: return padBtn(GLFW_GAMEPAD_BUTTON_RIGHT_THUMB); // R3: agachar
             default: return false;
             }
         };
@@ -1464,7 +1670,7 @@ int main(int argc, char** argv) {
             return bi;
         };
         if (lmbPressed && mouseCaptured && loadout.hand < 0 && !handling.busy() && playerAlive && comboClip.valid() &&
-            fightT < 0.0f && !coverOn && coverTrans == 0 && !vaultOn && !runJumpOn && body.grounded) {
+            fightT < 0.0f && !coverOn && coverTrans == 0 && !vaultOn && !runJumpOn && body.grounded && !wearArm) {
             if (comboStage == 0 || (comboStage == 2 && comboT >= kComboCancel)) { // começa (ou recomeça no fim)
                 comboStage = 1;
                 comboT = kComboStart;
@@ -1480,7 +1686,7 @@ int main(int argc, char** argv) {
             }
         }
         static bool kWas = false; // K: golpe sem arma
-        const bool kKey = !menuOpen && glfwGetKey(win, GLFW_KEY_K) == GLFW_PRESS;
+        const bool kKey = !menuOpen && (glfwGetKey(win, GLFW_KEY_K) == GLFW_PRESS || padKey(GLFW_KEY_K));
         bool fightPressed = (kKey && !kWas) || fightKeyDebug;
         fightKeyDebug = false;
         kWas = kKey;
@@ -1557,7 +1763,7 @@ int main(int argc, char** argv) {
 
         if (editorOpen) {
             // só a arma escolhida, no lugar do modo escolhido
-            const GunDef* d = defs[ed.gun];
+            const GunDef* d = defs[std::min(ed.gun, 2)];
             int slot = d->rifle ? (ed.mode == 2 ? ed.slot : 1) : 0;
             GunItem it;
             it.def = d;
@@ -1567,6 +1773,7 @@ int main(int argc, char** argv) {
             loadout.items.push_back(it);
             loadout.slots[slot] = 0;
             loadout.hand = ed.mode == 2 ? -1 : 0;
+            if (ed.gun == 3) loadout = Loadout(); // braço robótico: mão livre
         }
 
         // --- armas: pegar (E), sacar/guardar/trocar (1, 2, 3), soltar (G), mirar (botão direito),
@@ -1594,8 +1801,10 @@ int main(int argc, char** argv) {
                 if (d.x * d.x + d.z * d.z < 1.6f * 1.6f) wearNear = (int)i;
             }
         if (eKey && !eWas && wearNear >= 0) {
-            if (arena.mannequins[wearNear].second == 0) wearCoat = !wearCoat;
-            else wearHat = !wearHat;
+            int kd = arena.mannequins[wearNear].second;
+            if (kd == 0) wearCoat = !wearCoat;
+            else if (kd == 1) wearHat = !wearHat;
+            else if (armOk) { wearArm = !wearArm; armShots = kArmShots; armAimW = 0.0f; }
             coat.resetSim();
         }
         if (eKey && !eWas && pick >= 0) {
@@ -1641,6 +1850,8 @@ int main(int argc, char** argv) {
         if (!rmb && rmbWas) hipFireTimer = 0.0f; // soltou a mira: volta na hora (mesmo depois de atirar)
         rmbWas = rmb;
         bool aiming = armed && (rmb || hipFireTimer > 0.0f);
+        const bool armAiming = wearArm && loadout.hand < 0 && rmb && playerAlive && !handling.busy();
+        aiming = aiming || armAiming;
         cam.kick = approach(cam.kick, 0.0f, 9.0f, dt);
 
         glm::vec3 camF(std::sin(cam.yaw), 0.0f, std::cos(cam.yaw));
@@ -1757,7 +1968,8 @@ int main(int argc, char** argv) {
         // cobertura alta: só dá para mirar perto da quina (espia para fora); baixa: levanta e mira por cima
         if (coverOn && !coverF.low && edgeDist > 0.8f) { aiming = false; fireQueued = false; }
         aimW = approach(aimW, aiming ? 1.0f : 0.0f, aiming ? 16.0f : 8.0f, dt);
-        cam.aimBlend = approach(cam.aimBlend, armed && rmb && aiming ? 1.0f : 0.0f, 11.0f, dt);
+        cam.aimBlend = approach(cam.aimBlend, (armed || armAiming) && rmb && aiming ? 1.0f : 0.0f, 11.0f, dt);
+        armAimW = approach(armAimW, armAiming && aiming ? 1.0f : 0.0f, 9.0f, dt);
 
         // --- parkour: correndo de frente para um obstáculo baixo, salta por cima sozinho
         const float hSpeed = glm::length(glm::vec2(body.vel.x, body.vel.z));
@@ -1889,7 +2101,7 @@ int main(int argc, char** argv) {
                     // da pegada até o soco o corpo dele fica preso na mão esquerda (a gola na mão)
                     s.grabbed = fightT >= kFightGrab - 0.05f && fightT < kFightHit;
                     s.holdPos = fightHandOk ? fightHandL + fightDir * 0.20f : body.pos + fightDir * 0.85f;
-                    s.alert = true;
+                    s.alert = !s.passive;
                 }
                 if (!fightHit && fightT >= kFightHit) {
                     fightHit = true;
@@ -1967,13 +2179,24 @@ int main(int argc, char** argv) {
                 glm::vec3 head = glm::vec3(s.model * s.globals[HEAD][3]);
                 hitStop = uppercut ? 0.10f : 0.07f;
                 cam.kick += uppercut ? 0.06f : 0.035f;
-                if (s.health - (uppercut ? 70.0f : 45.0f) <= 0.0f) { // derrubou: voa (o gancho joga para cima)
+                // lado do golpe: o punho mais perto da cabeça dele, à esquerda ou à direita dele
+                const glm::mat4 approxM = glm::translate(glm::mat4(1.0f), body.pos) * glm::rotate(glm::mat4(1.0f), charYaw, glm::vec3(0, 1, 0));
+                const glm::vec3 hl = glm::vec3(approxM * globals[HAND_L][3]), hr = glm::vec3(approxM * globals[HAND_R][3]);
+                const glm::vec3 fist = glm::length(hl - head) < glm::length(hr - head) ? hl : hr;
+                const glm::vec3 sRight(-std::cos(s.yaw), 0.0f, std::sin(s.yaw));
+                const float side = glm::dot(fist - s.body.pos, sRight) < 0.0f ? 1.0f : -1.0f;
+                if (s.passive) { // alvo de treino: só a reação, não cai
+                    squad.headHit(hitI, uppercut ? 1 : 0, side);
+                    s.hurt = 0.0f;
+                } else if (s.health - (uppercut ? 70.0f : 45.0f) <= 0.0f) { // derrubou: voa (o gancho joga para cima)
                     squad.knockout(hitI, fwd * (uppercut ? 3.0f : 5.0f) + glm::vec3(0.0f, uppercut ? 6.5f : 2.0f, 0.0f),
                                    fwd * 5.0f + glm::vec3(0.0f, uppercut ? 6.0f : 1.0f, 0.0f), head);
                     hitKill = true;
                     ++kills;
                 } else {
                     squad.damage(hitI, uppercut ? 70.0f : 45.0f, fwd, body.pos, head);
+                    squad.headHit(hitI, uppercut ? 1 : 0, side);
+                    s.hurt = 0.0f; // a reação do clipe substitui o tranco genérico
                     s.body.pos += fwd * (uppercut ? 0.35f : 0.25f); // tranco para trás
                     s.body.vel += fwd * 2.0f;
                 }
@@ -2305,6 +2528,44 @@ int main(int argc, char** argv) {
             computeGlobals(skeleton, pose, globals);
             computeSkinMatrices(skeleton, globals, skin);
         }
+        // braço robótico: endireita, aponta para a mira e estica; clique dispara o raio
+        if (wearArm) {
+            armKick = approach(armKick, 0.0f, 7.0f, dt);
+            glm::vec3 wr, dir;
+            poseRoboArm(pose, globals, skin, charModel, aimPoint, armAimW, wr, dir);
+            const int all[] = {UARM_R, FARM_R, HAND_R, FING1_R, FING2_R, FING3_R, THUMB_R};
+            if (armAimW > 0.85f && lmbPressed && mouseCaptured && armShots > 0) {
+                glm::vec3 from = glm::vec3(charModel * glm::vec4(wr + dir * 0.13f, 1.0f));
+                glm::vec3 d = glm::normalize(aimPoint - from);
+                float wallT = world.raycast(from, d, 300.0f);
+                Squad::Hit h = squad.raycast(from, d, wallT);
+                float t = h.soldier >= 0 ? h.t : std::min(wallT, 300.0f);
+                if (h.soldier >= 0) {
+                    hitKill = squad.damage(h.soldier, h.head ? 200.0f : 90.0f, d, body.pos, from + d * h.t);
+                    kills += hitKill ? 1 : 0;
+                    hitMarker = 1.0f;
+                }
+                weapon.beams.push_back({from, from + d * t, 0.0f});
+                for (int i = 0; i < 18; ++i) { // faíscas azuis no ponto atingido
+                    glm::vec3 r(std::sin(i * 2.3f + t), std::cos(i * 1.7f), std::sin(i * 3.1f));
+                    weapon.particles.push_back({from + d * (t - 0.05f), (r - d) * 3.0f, glm::vec3(1.5f, 3.5f, 8.0f), 0.0f, 0.35f, 0.02f, false});
+                }
+                armKick = 1.0f;
+                if (--armShots <= 0) {
+                    // desmancha: pedaços azuis saem das juntas e o braço volta ao manequim
+                    for (int b : all) {
+                        glm::vec3 p = glm::vec3(charModel * armSkin[b] * glm::vec4(skeleton.bindJoint[b], 1.0f));
+                        for (int i = 0; i < 14; ++i) {
+                            glm::vec3 r(std::sin(i * 1.3f + b), std::cos(i * 2.1f + b) * 0.7f + 0.6f, std::sin(i * 0.7f + b * 2.0f));
+                            weapon.particles.push_back({p, r * 2.5f, glm::vec3(1.0f, 2.2f, 5.0f), 0.0f, 0.6f, 0.03f, false});
+                            weapon.particles.push_back({p, r * 0.6f, glm::vec3(0.6f, 0.7f, 0.85f), 0.0f, 1.2f, 0.08f, true});
+                        }
+                    }
+                    wearArm = false;
+                    armAimW = 0.0f;
+                }
+            }
+        }
         // água: cada pé que encosta numa poça e cada tiro que bate nela fazem uma onda
         {
             auto waterAt = [&](const glm::vec3& p) {
@@ -2352,6 +2613,11 @@ int main(int argc, char** argv) {
             poseArms(pp, charModel, ahead, ed.mode == 0 ? 1.0f : 0.0f, 0.0f);
             fillGuns(charModel, gunMats);
             applySway(gunMats, realDt, charModel); // prévia do balanço no editor
+            if (ed.gun == 3 && armOk) { // braço robótico: prévia mirando para a frente
+                glm::vec3 wr, dir;
+                Pose ap = pp;
+                poseRoboArm(ap, globals, skin, charModel, ahead, 1.0f, wr, dir);
+            }
             transferT = 1.0f;
         } else {
             lastGuns = gunMats;
@@ -2454,6 +2720,10 @@ int main(int argc, char** argv) {
             renderer.resize(fbw, fbh);
             scene.characterModel = charModel;
             scene.characterPos = visualPos;
+            scene.pushers.clear(); // grama e plantas se dobram em volta de quem passa
+            scene.pushers.push_back(glm::vec4(visualPos, 0.6f));
+            for (CharacterBody* b : squad.aliveBodies())
+                if (scene.pushers.size() < 8) scene.pushers.push_back(glm::vec4(b->pos, 0.6f));
             sceneGuns(gunMats);
             scene.actors.clear();
             scene.characterHide = 0;
@@ -2476,13 +2746,13 @@ int main(int argc, char** argv) {
                 // segurando pela frente, guardada pelas costas (ou pelo lado da cintura)
                 if (ed.mode != edLastMode) {
                     edLastMode = ed.mode;
-                    bool rifle = defs[ed.gun]->rifle;
+                    bool rifle = defs[std::min(ed.gun, 2)]->rifle;
                     edYaw = glm::radians(ed.mode == 0 ? -140.0f : ed.mode == 1 ? -40.0f : rifle ? 180.0f : -100.0f);
                     edPitch = 0.15f;
                     edDist = 2.2f;
                 }
                 float a = charYaw + edYaw;
-                glm::vec3 pivot = visualPos + glm::vec3(0.0f, ed.mode == 2 && !defs[ed.gun]->rifle ? 1.0f : 1.3f, 0.0f);
+                glm::vec3 pivot = visualPos + glm::vec3(0.0f, ed.mode == 2 && !defs[std::min(ed.gun, 2)]->rifle ? 1.0f : 1.3f, 0.0f);
                 glm::vec3 eye = pivot + glm::vec3(std::sin(a) * std::cos(edPitch), std::sin(edPitch),
                                                   std::cos(a) * std::cos(edPitch)) * edDist;
                 scene.view = glm::lookAt(eye, pivot, glm::vec3(0, 1, 0));
@@ -2546,6 +2816,10 @@ int main(int argc, char** argv) {
                     coat.addCoat(scene, scene.characterModel, scene.bones, scene.characterHide);
                 }
                 if (wearHat) coat.addHat(scene, scene.characterModel, scene.bones);
+                if ((wearArm || (editorOpen && ed.gun == 3)) && armOk) {
+                    scene.actors.push_back({&armModel, scene.characterModel, armSkin});
+                    scene.characterHide |= armMask;
+                }
                 dressMannequins(scene, cdt, world);
             }
             // tecidos: gravidade, vento (Configurações) e quem encosta (no editor também, para ver o vento)
@@ -2568,6 +2842,8 @@ int main(int argc, char** argv) {
                     cl->upload();
                 }
             }
+            const size_t propsBefore = scene.props.size();
+            if (sceneId >= 0) shapeProps(layouts[sceneId], scene.props);
             scene.dof = RenderScene::Dof();
             if (animEdit.active()) {
                 // câmera de cena: prévia numa textura do tamanho da janela (mostrada em 16:9 embaixo)
@@ -2593,6 +2869,7 @@ int main(int argc, char** argv) {
                     }
                     if ((pvFrame++ & 1) == 0) { // um quadro sim, um não: a prévia custa uma segunda renderização
                         RenderScene ps = scene;
+                        if (animEdit.studio()) toStudio(ps);
                         ps.view = animEdit.cineView();
                         ps.proj = animEdit.cineProj(16.0f / 9.0f);
                         ps.camPos = animEdit.cineEye();
@@ -2642,8 +2919,14 @@ int main(int argc, char** argv) {
                     footIK.reset();
                 }
             }
+            if (animEdit.studio()) {
+                RenderScene st = scene;
+                toStudio(st);
+                renderer.render(st, realDt);
+            } else
             renderer.render(scene, realDt);
             scene.props.resize(cinePropsAt);
+            scene.props.resize(propsBefore); // as formas entram de novo no próximo quadro
 
             menu::beginFrame();
             if (cine.active() || (cine.time() > 0.0f && cine.time() < Cinematic::kLength)) {
@@ -2690,6 +2973,15 @@ int main(int argc, char** argv) {
                     ed.gun = freeEdit.gunToEdit();
                     setEditor(true);
                 } else if (r == R::ChangeScene) {
+                    const int gone = freeEdit.takeDeletedScene();
+                    if (gone >= SceneCount && gone < (int)layouts.size()) {
+                        layouts.erase(layouts.begin() + gone);
+                        paintScene = -1; // os ids depois dela mudaram
+                    }
+                    while ((int)layouts.size() < sceneCount()) { // cena nova: vazia, personagem no meio
+                        layouts.emplace_back();
+                        layouts.back().load(root + "/" + sceneFile((int)layouts.size() - 1));
+                    }
                     gfx.scene = freeEdit.sceneTarget();
                     setupScene(gfx.scene);
                     gfx.save(settingsPath);
@@ -2776,6 +3068,11 @@ int main(int argc, char** argv) {
                 hud.inCover = coverOn;
                 hud.padStyle = scene.promptStyle;
                 hud.nextWave = hud.alive == 0 ? std::max(0.0f, 8.0f - waveT) : -1.0f;
+                if (playFromEditor) { // jogando pelo editor: a vida e os avisos ficam dentro da vista
+                    int ww, wh;
+                    glfwGetWindowSize(win, &ww, &wh);
+                    freeEdit.viewArea((float)ww, (float)wh, hud.x0, hud.y0, hud.x1, hud.y1);
+                }
                 menu::drawCombatHud(hud);
             }
             if (gfx.showFps) menu::drawFps(fpsShown, msShown);

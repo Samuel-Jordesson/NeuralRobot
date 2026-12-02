@@ -1,7 +1,10 @@
 #include "anim_editor.h"
 
 #include "aim_ik.h"
+#include "foot_ik.h"
 #include "guns.h"
+#include "mocap_video.h"
+#include "gl_util.h"
 
 #include <GLFW/glfw3.h>
 #include <imgui.h>
@@ -9,6 +12,10 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <mutex>
+#include <thread>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -127,6 +134,11 @@ bool AnimClip::load(const std::string& path) {
 
 // ---------------------------------------------------------------- editor
 void AnimEditor::begin(const std::string& root, const glm::vec3& stagePos, float stageYaw) {
+    if (const char* r = std::getenv("GA_RIG")) { // depuração: "tipo modo" (0 osso, 1 IK mão dir, 2 COG)
+        int k = 0, m = 1;
+        std::sscanf(r, "%d %d", &k, &m);
+        selKind_ = k; ik_ = 1; gizmoMode_ = m; if (k == 0) selBone_ = FARM_L;
+    }
     active_ = true;
     root_ = root;
     layout_.init(root + "/editor_animacao.ini", 0.18f, 0.22f, 0.28f);
@@ -359,8 +371,137 @@ void AnimEditor::update(GLFWwindow* win, float dt, const Skeleton& sk, glm::mat4
             if (autoKey_) setCamKey();
         }
     }
+    // ---- rig: W mover, E girar; manipulador do que está selecionado
+    if (!io.WantTextInput) {
+        if (glfwGetKey(win, GLFW_KEY_W) == GLFW_PRESS) gizmoMode_ = 0;
+        if (glfwGetKey(win, GLFW_KEY_E) == GLFW_PRESS) gizmoMode_ = 1;
+    }
+    {
+        const glm::vec2 m((float)mx, (float)my);
+        const glm::vec3 c = gizmoCenter();
+        const glm::mat3 A = gizmoAxes();
+        const float L = gizmoLen();
+        glm::vec2 cs;
+        const bool cOk = projC(c, cs);
+        auto segDist = [](glm::vec2 p, glm::vec2 a, glm::vec2 b) {
+            glm::vec2 ab = b - a;
+            float t = glm::clamp(glm::dot(p - a, ab) / std::max(1e-4f, glm::dot(ab, ab)), 0.0f, 1.0f);
+            return glm::length(p - (a + ab * t));
+        };
+        // pegar uma alça do manipulador (tem prioridade sobre clicar nos ossos)
+        if (lmb && !lmbWas_ && inView && !camGrab_ && cOk) {
+            int best = -1;
+            float bestD = 9.0f;
+            if (gizmoKind() == 0) {
+                if (glm::length(m - cs) < 9.0f) { best = 3; bestD = 0.0f; }
+                for (int i = 0; i < 3; ++i) {
+                    glm::vec2 e;
+                    if (!projC(c + A[i] * L, e)) continue;
+                    float d = segDist(m, cs + (e - cs) * 0.2f, e);
+                    if (d < bestD) { bestD = d; best = i; }
+                }
+            } else {
+                for (int i = 0; i < 3; ++i) {
+                    const glm::vec3 u = A[(i + 1) % 3], v = A[(i + 2) % 3];
+                    glm::vec2 prev;
+                    bool pOk = projC(c + u * L, prev);
+                    for (int k = 1; k <= 48; ++k) {
+                        float t = k / 48.0f * 6.2831853f;
+                        glm::vec2 cur;
+                        bool ok = projC(c + (u * std::cos(t) + v * std::sin(t)) * L, cur);
+                        if (ok && pOk) { float d = segDist(m, prev, cur); if (d < bestD) { bestD = d; best = i; } }
+                        prev = cur; pOk = ok;
+                    }
+                }
+            }
+            if (best >= 0) {
+                gAxis_ = best;
+                gDrag_ = true;
+                playing_ = false;
+                if (selKind_ == 1) ikTarget_ = ikCtlPos(ik_);
+            }
+        }
+        if (gDrag_ && lmb && (dx != 0.0f || dy != 0.0f) && cOk) {
+            const glm::vec2 d(dx, dy);
+            glm::vec3 delta(0.0f), axis(0.0f);
+            float ang = 0.0f;
+            if (gizmoKind() == 0) {
+                if (gAxis_ == 3) {
+                    const glm::mat3 inv = glm::transpose(glm::mat3(stageMatrix()));
+                    delta = (inv * right * dx - inv * up * dy) * camDist_ * 0.0016f;
+                } else {
+                    glm::vec2 e;
+                    if (projC(c + A[gAxis_] * L, e)) {
+                        glm::vec2 sa = e - cs;
+                        delta = A[gAxis_] * (glm::dot(d, sa) / std::max(1.0f, glm::dot(sa, sa)) * L);
+                    }
+                }
+            } else {
+                const glm::vec2 p0 = m - d - cs, p1 = m - cs;
+                ang = std::atan2(p1.y, p1.x) - std::atan2(p0.y, p0.x);
+                if (ang > 3.14159f) ang -= 6.2831853f;
+                if (ang < -3.14159f) ang += 6.2831853f;
+                axis = A[gAxis_];
+                const glm::vec3 camC = glm::vec3(glm::inverse(stageMatrix()) * glm::vec4(eye, 1.0f));
+                if (glm::dot(axis, camC - c) > 0.0f) ang = -ang; // anel visto de frente: horário na tela = negativo
+            }
+            if (selKind_ == 1) {
+                ikTarget_ += delta;
+                ikSolve(sk, ikTarget_);
+            } else if (selKind_ == 2 && gizmoKind() == 0) {
+                pose_.rootOffset += delta;
+            } else if (gizmoKind() == 1) {
+                const int b = selKind_ == 2 ? HIPS : selBone_;
+                glm::quat q = glm::angleAxis(ang, glm::normalize(axis));
+                glm::quat g = rotOf(globals_[b]);
+                glm::quat pg = sk.parent[b] >= 0 ? rotOf(globals_[sk.parent[b]]) : glm::quat(1, 0, 0, 0);
+                pose_.rot[b] = glm::normalize(glm::inverse(pg) * q * g);
+            }
+            poseEdited_ = true;
+            computeGlobals(sk, pose_, globals_);
+        }
+        if (gDrag_ && !lmb) {
+            gDrag_ = false;
+            gAxis_ = -1;
+            if (poseEdited_ && autoKey_) {
+                if (selKind_ == 1) ikKey();
+                else if (selKind_ == 2 && gizmoKind() == 0) setRootKey(time_, pose_.rootOffset);
+                else { int b = selKind_ == 2 ? HIPS : selBone_; setBoneKey(b, time_, pose_.rot[b]); }
+                poseEdited_ = false;
+            }
+        }
+    }
+    // clicar num controle IK (caixa na mão / no chão embaixo do pé) ou no anel do corpo (COG)
+    if (lmb && !lmbWas_ && inView && !camGrab_ && !gDrag_) {
+        const glm::vec2 m((float)mx, (float)my);
+        int pick = -1;
+        float bestD = 11.0f;
+        for (int k = 0; k < 4; ++k) {
+            glm::vec2 s;
+            if (projC(ikCtlPos(k), s) && glm::length(s - m) < bestD) { bestD = glm::length(s - m); pick = k; }
+        }
+        bool cog = false;
+        if (pick < 0) { // anel do COG: círculo no chão em volta do quadril
+            glm::vec3 h = glm::vec3(globals_[HIPS][3]);
+            for (int k = 0; k < 48 && !cog; ++k) {
+                float t = k / 48.0f * 6.2831853f;
+                glm::vec2 s;
+                if (projC(glm::vec3(h.x + std::cos(t) * 0.42f, h.y, h.z + std::sin(t) * 0.42f), s) && glm::length(s - m) < 7.0f) cog = true;
+            }
+        }
+        if (pick >= 0) {
+            selKind_ = 1; ik_ = pick; ikTarget_ = ikCtlPos(pick); gizmoMode_ = 0;
+            static const char* nm[4] = {"IK mão esquerda", "IK mão direita", "IK pé esquerdo", "IK pé direito"};
+            status_ = std::string("Controle ") + nm[pick] + ": arraste as setas";
+            lmbWas_ = true; // não deixa o clique cair nos ossos
+        } else if (cog) {
+            selKind_ = 2;
+            status_ = "Corpo inteiro (COG): W move, E gira";
+            lmbWas_ = true;
+        }
+    }
     // clicar num osso seleciona e começa a girar (Shift no quadril: move o corpo)
-    if (lmb && !lmbWas_ && inView && !camGrab_) {
+    if (lmb && !lmbWas_ && inView && !camGrab_ && !gDrag_) {
         int best = -1;
         float bestD = 14.0f;
         for (int b = 0; b < BONE_COUNT; ++b) {
@@ -370,6 +511,7 @@ void AnimEditor::update(GLFWwindow* win, float dt, const Skeleton& sk, glm::mat4
         }
         if (best >= 0) {
             selBone_ = best;
+            selKind_ = 0;
             dragging_ = true;
             draggingRoot_ = best == HIPS && (glfwGetKey(win, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS);
             playing_ = false;
@@ -450,6 +592,8 @@ void AnimEditor::timelineUi(float x0, float y0, float w, float h) {
 bool AnimEditor::drawUi(const Skeleton& sk, const std::vector<std::string>& gunNames) {
     layout_.handle(56.0f, winW_, winH_); // divisórias arrastáveis entre os painéis
     bool back = false;
+    sk_ = &sk;
+    videoPoll();
     const ImGuiWindowFlags fixed = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus;
     const Rect vr = viewRect();
@@ -474,6 +618,24 @@ bool AnimEditor::drawUi(const Skeleton& sk, const std::vector<std::string>& gunN
         file_ = (fs::path(root_) / "anims" / (n + ".anim")).string();
         if (clip_.save(file_)) { dirty_ = false; status_ = "Salvo em anims/" + n + ".anim"; scanLibrary(); }
         else status_ = "Erro ao salvar";
+    }
+    ImGui::SameLine();
+    {
+        const bool vm = videoMode_;
+        if (vm) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.45f, 0.10f, 1.0f));
+        if (ImGui::Button(vm ? "Modo: gerar por vídeo" : "Gerar por vídeo")) videoMode_ = !videoMode_;
+        if (vm) ImGui::PopStyleColor();
+        ImGui::SameLine();
+        if (ImGui::Button(studio_ ? "Fundo: estúdio" : "Fundo: cenário")) studio_ = !studio_;
+        ImGui::SameLine();
+        for (int m = 0; m < 2; ++m) {
+            const bool on = gizmoMode_ == m;
+            if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.30f, 0.45f, 0.85f, 1.0f));
+            if (ImGui::Button(m == 0 ? "Mover (W)" : "Girar (E)")) gizmoMode_ = m;
+            if (on) ImGui::PopStyleColor();
+            ImGui::SameLine();
+        }
+        if (ImGui::Button("Corpo (COG)")) selKind_ = 2;
     }
     ImGui::SameLine();
     ImGui::TextDisabled("%s", status_.c_str());
@@ -510,6 +672,36 @@ bool AnimEditor::drawUi(const Skeleton& sk, const std::vector<std::string>& gunN
     }
     if (library_.empty()) ImGui::TextDisabled("Nenhuma animação salva ainda.");
     ImGui::EndChild();
+    if (!clip_.name.empty() && std::find(library_.begin(), library_.end(), clip_.name) != library_.end()) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.16f, 0.14f, 1.0f));
+        if (ImGui::Button(("Apagar \"" + clip_.name + "\"").c_str(), ImVec2(-1, 0))) { delAsk_ = clip_.name; ImGui::OpenPopup("Apagar animação?"); }
+        ImGui::PopStyleColor();
+    }
+    if (ImGui::BeginPopupModal("Apagar animação?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("Apagar \"%s\" de vez? Não dá para desfazer.", delAsk_.c_str());
+        if (ImGui::Button("Apagar", ImVec2(120, 0))) {
+            std::error_code ec;
+            const fs::path a = fs::path(root_) / "anims";
+            fs::remove(a / (delAsk_ + ".anim"), ec);
+            fs::remove(a / (delAsk_ + ".ajustes"), ec);
+            for (const char* ext : {".txt", ".txt.2d", ".txt.deteccao.json"}) fs::remove(a / "video" / (delAsk_ + ext), ec);
+            if (clip_.name == delAsk_) {
+                clip_ = AnimClip();
+                clip_.name = "nova_animacao";
+                std::snprintf(nameBuf_, sizeof(nameBuf_), "%s", clip_.name.c_str());
+                file_.clear();
+                time_ = 0.0f;
+                dirty_ = false;
+            }
+            if (vidAnim_ == delAsk_) { vidAnim_.clear(); overlay_.clear(); }
+            status_ = "Apagada: " + delAsk_;
+            scanLibrary();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancelar", ImVec2(120, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
     ImGui::Separator();
     ImGui::TextUnformatted("Ossos do personagem");
     ImGui::BeginChild("ossos", ImVec2(0, 0), true);
@@ -524,6 +716,8 @@ bool AnimEditor::drawUi(const Skeleton& sk, const std::vector<std::string>& gunN
     ImGui::SetNextWindowPos(ImVec2(vr.x1, vr.y0));
     ImGui::SetNextWindowSize(ImVec2(winW_ - vr.x1, winH_ - vr.y0));
     ImGui::Begin("Detalhes##anim", nullptr, fixed);
+    if (videoMode_) { videoUi(); ImGui::Separator(); }
+    else if (vid_ && clip_.name == vidAnim_) { videoPreview(); ImGui::Separator(); }
     ImGui::TextColored(ImVec4(0.95f, 0.62f, 0.16f, 1), "Osso: %s", sk.name[selBone_]);
     {
         glm::vec3 e = glm::degrees(glm::eulerAngles(pose_.rot[selBone_]));
@@ -684,6 +878,7 @@ bool AnimEditor::drawUi(const Skeleton& sk, const std::vector<std::string>& gunN
             fg->AddText(ImVec2(ex + 10, ey - 8), col, "Câmera");
         }
     }
+    drawRig(fg, sk);
     for (int b = 0; b < BONE_COUNT; ++b) {
         int pb = sk.parent[b];
         if (pb >= 0 && jointScreen_[b].z > 0.5f && jointScreen_[pb].z > 0.5f)
@@ -899,5 +1094,388 @@ void AnimEditor::cameraUi() {
     if (arCam_) {
         ImGui::TextDisabled("%s", mocap_.oriLive() ? "Giroscópio chegando" : "Esperando o giroscópio do celular...");
         if (ImGui::SmallButton("Recentrar")) arInit_ = false;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gerar animação a partir de um vídeo: escolhe o arquivo, o MediaPipe acha corpo, mãos e cabeça
+// em cada quadro (segundo plano, com progresso) e o resultado vira uma animação normal do editor,
+// com chaves em todos os ossos: dá para mexer, apagar e acrescentar chaves e salvar.
+struct AnimEditor::VideoJob {
+    std::thread th;
+    std::atomic<int> done{0}, total{0};
+    std::atomic<bool> finished{false};
+    std::atomic<int> pid{0};
+    bool ok = false;
+    std::mutex m;
+    std::string log, points, anim, name;
+    bool standing = true;
+    float qa = -1.0f, qb = -1.0f, qc = 0.0f;
+    int qd = 0;
+    ~VideoJob() { if (th.joinable()) th.join(); }
+};
+
+namespace fs = std::filesystem;
+namespace {
+std::string shq(const std::string& s) { // aspas simples para o shell
+    std::string r = "'";
+    for (char c : s) { if (c == '\'') r += "'\\''"; else r += c; }
+    return r + "'";
+}
+} // namespace
+
+void AnimEditor::videoUi() {
+    ImGui::TextColored(ImVec4(0.95f, 0.62f, 0.16f, 1), "Gerar animação por vídeo");
+    ImGui::TextWrapped("Grave a pessoa inteira no quadro, câmera parada, boa luz. "
+                       "O vídeo é analisado aqui no PC (pode levar alguns minutos).");
+    const bool busy = job_ && !job_->finished;
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Button("Escolher vídeo...", ImVec2(-1, 0))) {
+        FILE* p = popen("zenity --file-selection --title='Escolher vídeo para a animação' "
+                        "--file-filter='Vídeos | *.mp4 *.MP4 *.mov *.MOV *.avi *.mkv *.webm *.m4v' 2>/dev/null", "r");
+        if (p) {
+            char buf[4096] = {};
+            if (std::fgets(buf, sizeof(buf), p)) {
+                std::string f(buf);
+                while (!f.empty() && (f.back() == '\n' || f.back() == '\r')) f.pop_back();
+                if (!f.empty()) { videoPath_ = f; loadVideoPreview(f); }
+            }
+            pclose(p);
+        }
+    }
+    ImGui::EndDisabled();
+    videoPreview();
+    ImGui::BeginDisabled(busy);
+    ImGui::TextDisabled("%s", videoPath_.empty() ? "Nenhum vídeo escolhido" : fs::path(videoPath_).filename().string().c_str());
+    ImGui::Checkbox("Pessoa em pé (usar as pernas do vídeo)", &videoStanding_);
+    if (!videoStanding_) ImGui::TextDisabled("Sentado: pernas ficam na pose de quem está sentado.");
+    ImGui::BeginDisabled(videoPath_.empty());
+    if (ImGui::Button("Gerar animação", ImVec2(-1, 32))) {
+        std::string n = fs::path(videoPath_).stem().string();
+        for (char& ch : n) if (!std::isalnum((unsigned char)ch)) ch = '_';
+        if (n.empty()) n = "video";
+        n = "video_" + n;
+        fs::path dir = fs::path(root_) / "anims" / "video";
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        auto j = std::make_shared<VideoJob>();
+        j->name = n;
+        j->standing = videoStanding_;
+        j->points = (dir / (n + ".txt")).string();
+        j->anim = (fs::path(root_) / "anims" / (n + ".anim")).string();
+        const char* home = std::getenv("HOME");
+        std::string base = std::string(home ? home : ".") + "/.local/share/ga-mocap";
+        std::string py = fs::exists(base + "/venv/bin/python") ? base + "/venv/bin/python" : "python3";
+        std::string cmd = shq(py) + " -u " + shq((fs::path(root_) / "tools/mocap/video_mocap.py").string()) + " " +
+                          shq(videoPath_) + " " + shq(base + "/models") + " " + shq(j->points) + " 2>&1";
+        VideoJob* jp = j.get();
+        j->th = std::thread([jp, cmd]() {
+            FILE* p = popen(cmd.c_str(), "r");
+            if (!p) { std::lock_guard<std::mutex> l(jp->m); jp->log = "não deu para rodar o Python"; jp->finished = true; return; }
+            char line[1024];
+            while (std::fgets(line, sizeof(line), p)) {
+                int a = 0, b = 0;
+                float qa = 0, qb = 0, qc = 0;
+                int qd = 0;
+                if (std::sscanf(line, "PROG %d %d", &a, &b) == 2) { jp->done = a; jp->total = b; continue; }
+                if (std::sscanf(line, "QUAL %f %f %f %d", &qa, &qb, &qc, &qd) >= 2) { jp->qa = qa; jp->qb = qb; jp->qc = qc; jp->qd = qd; continue; }
+                std::lock_guard<std::mutex> l(jp->m);
+                jp->log = line;
+            }
+            int rc = pclose(p);
+            jp->ok = rc == 0 && fs::exists(jp->points);
+            jp->finished = true;
+        });
+        job_ = j;
+        status_ = "Analisando o vídeo...";
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    if (job_) {
+        if (!job_->finished) {
+            int d = job_->done, t = job_->total;
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), t > 0 ? "quadro %d de %d" : "começando...", d, t);
+            ImGui::ProgressBar(t > 0 ? (float)d / t : 0.0f, ImVec2(-1, 0), buf);
+        } else {
+            std::lock_guard<std::mutex> l(job_->m);
+            ImGui::TextWrapped("%s", job_->log.c_str());
+        }
+    }
+}
+
+void AnimEditor::videoPoll() {
+    if (!job_ || !job_->finished || !sk_) return;
+    auto j = job_;
+    job_.reset();
+    if (j->th.joinable()) j->th.join();
+    if (!j->ok) {
+        status_ = "Falhou a análise do vídeo: " + j->log;
+        while (!status_.empty() && status_.back() == '\n') status_.pop_back();
+        job_ = j; // mantém a mensagem no painel
+        return;
+    }
+    std::string msg;
+    if (!bakeVideoMocap(*sk_, j->points, j->anim, !j->standing, msg)) { status_ = "Erro ao gerar: " + msg; return; }
+    AnimClip c;
+    if (!c.load(j->anim)) { status_ = "Erro ao abrir a animação gerada"; return; }
+    clip_ = c;
+    clip_.name = j->name;
+    std::snprintf(nameBuf_, sizeof(nameBuf_), "%s", j->name.c_str());
+    file_ = j->anim;
+    time_ = 0.0f;
+    dirty_ = false;
+    poseEdited_ = false;
+    playing_ = true;
+    videoMode_ = false;
+    vidAnim_ = j->name;
+    loadOverlay(j->points + ".2d");
+    qualDetect_ = j->qa;
+    qualVis_ = j->qb;
+    qualGuess_ = j->qc;
+    qualCalib_ = j->qd;
+    scanLibrary();
+    status_ = "Animação do vídeo pronta (anims/" + j->name + ".anim): edite as chaves e salve";
+}
+
+struct AnimEditor::VideoFrames {
+    std::thread th;
+    std::atomic<bool> ready{false};
+    int w = 0, h = 0;
+    float fps = 15.0f;
+    std::vector<std::vector<unsigned char>> frames;
+    ~VideoFrames() { if (th.joinable()) th.join(); }
+};
+
+void AnimEditor::loadVideoPreview(const std::string& path) {
+    auto v = std::make_shared<VideoFrames>();
+    VideoFrames* vp = v.get();
+    v->th = std::thread([vp, path]() {
+        // tamanho original -> quadros de 320 px de altura no máximo, 15 por segundo
+        int W = 0, H = 0;
+        if (FILE* p = popen(("ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x " + shq(path)).c_str(), "r")) {
+            if (std::fscanf(p, "%dx%d", &W, &H) != 2) W = H = 0;
+            pclose(p);
+        }
+        if (W <= 0 || H <= 0) { vp->ready = true; return; }
+        int h = std::min(H, 320), w = (int)std::lround((float)W * h / H) & ~1;
+        std::string cmd = "ffmpeg -v error -i " + shq(path) + " -vf fps=15,scale=" + std::to_string(w) + ":" + std::to_string(h) +
+                          " -f rawvideo -pix_fmt rgba - 2>/dev/null";
+        FILE* p = popen(cmd.c_str(), "r");
+        if (!p) { vp->ready = true; return; }
+        const size_t sz = (size_t)w * h * 4;
+        std::vector<std::vector<unsigned char>> fr;
+        for (int n = 0; n < 15 * 120; ++n) { // até 2 minutos
+            std::vector<unsigned char> buf(sz);
+            if (std::fread(buf.data(), 1, sz, p) != sz) break;
+            fr.push_back(std::move(buf));
+        }
+        pclose(p);
+        vp->w = w; vp->h = h;
+        vp->frames = std::move(fr);
+        vp->ready = true;
+    });
+    vid_ = v;
+    vidShown_ = -1;
+    vidClock_ = 0.0f;
+}
+
+void AnimEditor::videoPreview() {
+    if (!vid_) return;
+    if (!vid_->ready) { ImGui::TextDisabled("Carregando o vídeo..."); return; }
+    if (vid_->frames.empty()) { ImGui::TextDisabled("Não deu para abrir o vídeo (ffmpeg instalado?)"); return; }
+    const int n = (int)vid_->frames.size();
+    float t;
+    if (clip_.name == vidAnim_ && !vidAnim_.empty()) t = time_ + vidOffset_; // segue a linha do tempo (pula a calibração)
+    else { vidClock_ += ImGui::GetIO().DeltaTime; t = std::fmod(vidClock_, n / vid_->fps); }
+    int f = std::clamp((int)(t * vid_->fps), 0, n - 1);
+    if (!vidTex_) {
+        glGenTextures(1, &vidTex_);
+        glBindTexture(GL_TEXTURE_2D, vidTex_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        vidShown_ = -1;
+    }
+    if (f != vidShown_) {
+        glBindTexture(GL_TEXTURE_2D, vidTex_);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, vid_->w, vid_->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, vid_->frames[f].data());
+        vidShown_ = f;
+    }
+    float aw = ImGui::GetContentRegionAvail().x;
+    float hh = std::min(aw * vid_->h / vid_->w, 260.0f);
+    float ww = hh * vid_->w / vid_->h;
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (aw - ww) * 0.5f));
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImGui::Image((ImTextureID)(intptr_t)vidTex_, ImVec2(ww, hh));
+    if (showOverlay_ && !overlay_.empty()) {
+        // esqueleto que a IA achou neste instante: verde = bem visto, vermelho = chutado (escondido)
+        int k = std::clamp((int)std::lround((t - vidOffset_) * ovFps_), 0, (int)overlay_.size() - 1);
+        const auto& P = overlay_[k];
+        static const int E[][2] = {{11, 12}, {11, 13}, {13, 15}, {12, 14}, {14, 16}, {11, 23}, {12, 24}, {23, 24},
+                                   {23, 25}, {25, 27}, {27, 29}, {29, 31}, {27, 31}, {24, 26}, {26, 28}, {28, 30}, {30, 32}, {28, 32}, {0, 11}, {0, 12}};
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        auto S = [&](int j) { return ImVec2(p0.x + P[j].x * ww, p0.y + P[j].y * hh); };
+        auto col = [](float v) { v = std::clamp((v - 0.3f) / 0.5f, 0.0f, 1.0f); return IM_COL32((int)(255 * (1 - v)), (int)(220 * v + 35), 60, 230); };
+        for (auto& e : E) dl->AddLine(S(e[0]), S(e[1]), col(std::min(P[e[0]].z, P[e[1]].z)), 2.0f);
+        for (int j : {0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28}) dl->AddCircleFilled(S(j), 2.5f, col(P[j].z));
+    }
+    ImGui::TextDisabled("Vídeo: %.1f s / %.1f s", f / vid_->fps, n / vid_->fps);
+    if (!overlay_.empty()) {
+        ImGui::Checkbox("Mostrar o que a IA viu", &showOverlay_);
+        if (qualDetect_ >= 0.0f) {
+            float q = qualDetect_ * qualVis_;
+            ImVec4 c = q > 0.8f ? ImVec4(0.4f, 0.9f, 0.4f, 1) : q > 0.55f ? ImVec4(0.95f, 0.8f, 0.3f, 1) : ImVec4(0.95f, 0.4f, 0.3f, 1);
+            ImGui::TextColored(c, "Confiança: %.0f%% (pessoa achada em %.0f%% dos quadros)", q * 100.0f, qualDetect_ * 100.0f);
+            if (qualGuess_ > 0.005f)
+                ImGui::TextWrapped("Deduzido (partes que a câmera não viu): %.0f%% — completado pelo movimento antes/depois, "
+                                   "pelo outro lado do corpo ou por uma pose relaxada.", qualGuess_ * 100.0f);
+            if (qualCalib_ > 0) ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 1), "Calibrado pela pose T: %d medidas do corpo", qualCalib_);
+            else ImGui::TextDisabled("Dica: comece o vídeo em pose T (girando a câmera em volta) para calibrar o corpo.");
+            if (q <= 0.8f) ImGui::TextWrapped("Partes vermelhas foram chutadas (fora do quadro ou escondidas): confira e corrija essas chaves.");
+        }
+    }
+}
+
+void AnimEditor::loadOverlay(const std::string& path) {
+    overlay_.clear();
+    std::ifstream in(path);
+    int n = 0;
+    if (!(in >> ovFps_ >> n)) return;
+    vidOffset_ = 0.0f;
+    std::string rest;
+    std::getline(in, rest);
+    std::sscanf(rest.c_str(), "%f", &vidOffset_);
+    for (int i = 0; i < n; ++i) {
+        std::vector<glm::vec3> P(33);
+        for (auto& p : P) in >> p.x >> p.y >> p.z;
+        if (!in) break;
+        overlay_.push_back(std::move(P));
+    }
+}
+
+// ---------------------------------------------------------------- rig (controles e manipulador)
+bool AnimEditor::projC(const glm::vec3& p, glm::vec2& s) const {
+    return project(glm::vec3(stageMatrix() * glm::vec4(p, 1.0f)), s.x, s.y);
+}
+
+glm::vec3 AnimEditor::ikCtlPos(int k) const {
+    if (k < 2) { // mão: um pouco além do punho, na direção dos dedos
+        const int h = k == 0 ? HAND_L : HAND_R, f = k == 0 ? FING1_L : FING1_R;
+        glm::vec3 a = glm::vec3(globals_[h][3]), b = glm::vec3(globals_[f][3]);
+        return a + (b - a) * 0.6f;
+    }
+    // pé: no chão, embaixo do tornozelo
+    const int f = k == 2 ? FOOT_L : FOOT_R;
+    glm::vec3 a = glm::vec3(globals_[f][3]);
+    return a;
+}
+
+int AnimEditor::gizmoKind() const {
+    if (selKind_ == 1) return 0;
+    if (selKind_ == 2) return gizmoMode_;
+    return 1; // osso: só gira (para mover use o controle IK ou o COG)
+}
+
+glm::vec3 AnimEditor::gizmoCenter() const {
+    if (selKind_ == 1) return ikCtlPos(ik_);
+    if (selKind_ == 2) return glm::vec3(globals_[HIPS][3]);
+    return glm::vec3(globals_[selBone_][3]);
+}
+
+glm::mat3 AnimEditor::gizmoAxes() const {
+    if (gizmoKind() == 0) return glm::mat3(1.0f); // mover: eixos do personagem (X lado, Y cima, Z frente)
+    const int b = selKind_ == 2 ? HIPS : selBone_;
+    glm::mat3 r(globals_[b]);
+    for (int i = 0; i < 3; ++i) r[i] = glm::normalize(r[i]);
+    return r;
+}
+
+float AnimEditor::gizmoLen() const {
+    float base = selKind_ == 2 ? 0.32f : (selKind_ == 0 && selBone_ >= FING1_L) ? 0.06f : 0.18f;
+    return base * std::clamp(camDist_ / 3.5f, 0.5f, 3.0f);
+}
+
+void AnimEditor::ikSolve(const Skeleton& sk, const glm::vec3& target) {
+    if (ik_ < 2) {
+        const bool right = ik_ == 1;
+        const int h = right ? HAND_R : HAND_L, f = right ? FING1_R : FING1_L;
+        // o controle fica entre o punho e os dedos: o punho vai para o alvo menos esse pedaço
+        glm::vec3 off = (glm::vec3(globals_[f][3]) - glm::vec3(globals_[h][3])) * 0.6f;
+        glm::mat4 hm = globals_[h];
+        hm[3] = glm::vec4(target - off, 1.0f);
+        applyHandTarget(sk, pose_, right, hm, 1.0f);
+    } else {
+        legTo(sk, pose_, ik_ - 2, target, 1.0f);
+    }
+}
+
+void AnimEditor::ikKey() {
+    static const int arm[2][4] = {{CLAV_L, UARM_L, FARM_L, HAND_L}, {CLAV_R, UARM_R, FARM_R, HAND_R}};
+    static const int leg[2][3] = {{THIGH_L, SHIN_L, FOOT_L}, {THIGH_R, SHIN_R, FOOT_R}};
+    if (ik_ < 2) for (int b : arm[ik_]) setBoneKey(b, time_, pose_.rot[b]);
+    else for (int b : leg[ik_ - 2]) setBoneKey(b, time_, pose_.rot[b]);
+}
+
+void AnimEditor::drawRig(ImDrawList* dl, const Skeleton&) const {
+    const ImU32 axC[3] = {IM_COL32(235, 60, 60, 255), IM_COL32(90, 220, 70, 255), IM_COL32(70, 130, 255, 255)};
+    const ImU32 hot = IM_COL32(255, 230, 60, 255);
+    auto P = [&](const glm::vec3& p, ImVec2& o) { glm::vec2 s; bool ok = projC(p, s); o = ImVec2(s.x, s.y); return ok; };
+    // COG: anel laranja no chão do quadril
+    {
+        glm::vec3 h = glm::vec3(globals_[HIPS][3]);
+        ImVec2 pts[49];
+        bool ok = true;
+        for (int k = 0; k <= 48; ++k) {
+            float t = k / 48.0f * 6.2831853f;
+            ok &= P(glm::vec3(h.x + std::cos(t) * 0.42f, h.y, h.z + std::sin(t) * 0.42f), pts[k]);
+        }
+        if (ok) dl->AddPolyline(pts, 49, selKind_ == 2 ? hot : IM_COL32(255, 140, 30, 220), 0, selKind_ == 2 ? 3.0f : 2.0f);
+    }
+    // controles IK: caixas (mãos azul/vermelho como no Maya: esquerda azul, direita vermelha)
+    for (int k = 0; k < 4; ++k) {
+        ImVec2 s;
+        if (!P(ikCtlPos(k), s)) continue;
+        const bool sel = selKind_ == 1 && ik_ == k;
+        const ImU32 c = sel ? hot : (k % 2 == 0 ? IM_COL32(80, 160, 255, 230) : IM_COL32(255, 80, 80, 230));
+        const float r = k < 2 ? 7.0f : 9.0f;
+        dl->AddRect(ImVec2(s.x - r, s.y - r), ImVec2(s.x + r, s.y + r), c, 2.0f, 0, sel ? 3.0f : 2.0f);
+    }
+    // manipulador
+    const glm::vec3 c = gizmoCenter();
+    const glm::mat3 A = gizmoAxes();
+    const float L = gizmoLen();
+    ImVec2 cs;
+    if (!P(c, cs)) return;
+    if (gizmoKind() == 0) {
+        for (int i = 0; i < 3; ++i) {
+            ImVec2 e;
+            if (!P(c + A[i] * L, e)) continue;
+            const ImU32 col = gAxis_ == i ? hot : axC[i];
+            dl->AddLine(cs, e, col, 3.0f);
+            // ponta da seta
+            ImVec2 d(e.x - cs.x, e.y - cs.y);
+            float l = std::sqrt(d.x * d.x + d.y * d.y);
+            if (l > 1.0f) {
+                d.x /= l; d.y /= l;
+                ImVec2 n(-d.y, d.x);
+                dl->AddTriangleFilled(ImVec2(e.x + d.x * 12, e.y + d.y * 12), ImVec2(e.x + n.x * 6, e.y + n.y * 6),
+                                      ImVec2(e.x - n.x * 6, e.y - n.y * 6), col);
+            }
+        }
+        dl->AddRectFilled(ImVec2(cs.x - 5, cs.y - 5), ImVec2(cs.x + 5, cs.y + 5), gAxis_ == 3 ? hot : IM_COL32(255, 255, 120, 220));
+    } else {
+        for (int i = 0; i < 3; ++i) {
+            const glm::vec3 u = A[(i + 1) % 3], v = A[(i + 2) % 3];
+            ImVec2 pts[49];
+            bool ok = true;
+            for (int k = 0; k <= 48; ++k) {
+                float t = k / 48.0f * 6.2831853f;
+                ok &= P(c + (u * std::cos(t) + v * std::sin(t)) * L, pts[k]);
+            }
+            if (ok) dl->AddPolyline(pts, 49, gAxis_ == i ? hot : axC[i], 0, gAxis_ == i ? 3.5f : 2.2f);
+        }
     }
 }

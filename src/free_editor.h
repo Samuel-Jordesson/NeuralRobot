@@ -5,6 +5,7 @@
 #include "physics.h"
 #include "panel_layout.h"
 #include "renderer.h"
+#include "edit_mesh.h"
 
 #include <atomic>
 #include <map>
@@ -47,6 +48,8 @@ public:
     void end() { active_ = false; }
     int gunToEdit() const { return gunToEdit_; }
     int sceneTarget() const { return sceneTarget_; }
+    // cena apagada nesta troca (o jogo tira o layout dela); -1 = nenhuma
+    int takeDeletedScene() { int d = deletedScene_; deletedScene_ = -1; return d; }
     void setStatus(const std::string& s) { status_ = s; }
 
     // Câmera e gestos (antes do desenho). Monta view/proj da câmera livre (a imagem fica no
@@ -57,10 +60,40 @@ public:
     Result drawUi(Context& ctx, const glm::mat4& viewProj, int fbw, int fbh);
     // Jogando pelo editor: a imagem do jogo vai para a vista e os painéis ficam em volta.
     glm::mat4 viewportFix(float W, float H, float fullAspect) const;
+    // área da vista (onde o jogo aparece) na janela
+    void viewArea(float W, float H, float& x0, float& y0, float& x1, float& y1) const;
     void drawPlaying(Context& ctx);
 
 private:
-    enum Kind { None, Prop, Box, DoorSel, Spawn, Start, Gun, ExtraDoor, Light, ClothSel };
+    enum Kind { None, Prop, Box, DoorSel, Spawn, Start, Gun, ExtraDoor, Light, ClothSel, Shape };
+    // ---- formas (cubo, esfera, pirâmide) e modo de edição estilo Blender (Tab)
+    bool editMesh_ = false;
+    int selMode_ = 0;                         // 0 vértice, 1 aresta, 2 face
+    std::vector<int> selV_, selF_;
+    std::vector<std::pair<int, int>> selE_;
+    int editOp_ = 0;                          // 0 nada, 1 mover, 2 escala, 3 extrudar (arrastando), 4 bevel
+    int opAxis_ = -1;
+    EditMesh opBase_, opOrig_;
+    double opMx0_ = 0.0, opMy0_ = 0.0;
+    std::vector<int> opVerts_;
+    glm::vec3 opNormal_{0.0f};
+    std::vector<std::pair<glm::vec3, glm::vec3>> opEdges_;
+    float bevelWidth_ = 0.05f;
+    int bevelSeg_ = 1;
+    int dragShape_ = -1;                      // arrastando um botão de forma para a vista
+    void addShape(Context& c, int type, const glm::vec3& at);
+    Result shapeEditUpdate(GLFWwindow* win, Context& c, bool inView, bool lmbPress, bool rmbPress, double mx, double my,
+                           const std::function<bool(int)>& pressed);
+    void shapeEditPick(GLFWwindow* win, Context& c, float mx, float my, bool add);
+    void shapeEditOverlay(struct ImDrawList* dl, Context& c);
+    void shapeDetails(Context& c, bool& edited, bool& finished);
+    void shapeSideMenu(Context& c);
+    void shapeToolbar(Context& c, Result& res, float bh);
+    std::vector<int> selVerts(Context& c) const; // vértices envolvidos na seleção (qualquer modo)
+    std::vector<int> selFacesAny(Context& c) const;
+    void startEditOp(Context& c, int op);
+    bool applyBevel(Context& c, float width);
+    bool projW(const glm::vec3& p, glm::vec2& out) const; // mundo -> tela (pixels da janela)
     struct Ray { glm::vec3 o, d; };
     struct Asset {
         std::string rel, name;
@@ -210,7 +243,8 @@ private:
     char filter_[64] = {};
     std::string status_;
     bool dirty_ = false; // mudou algo que ainda não foi salvo
-    int gunToEdit_ = 0, sceneTarget_ = 0;
+    int gunToEdit_ = 0, sceneTarget_ = 0, deletedScene_ = -1;
+    char newSceneName_[64] = "Minha cena";
 
     // importação (janela de escolher arquivo roda em outra thread)
     struct Import {

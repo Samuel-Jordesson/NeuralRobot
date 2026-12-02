@@ -86,10 +86,14 @@ struct RenderScene {
     std::vector<glm::vec4> ripples;
 
     // HUD
+    std::vector<glm::vec4> pushers; // quem dobra a grama: pés (xyz) e raio (w)
     float crosshairAlpha = 0.0f;
     float promptAlpha = 0.0f;
     int promptStyle = 0; // ícone de "pegar": 0 tecla E, 1 botão X (Xbox), 2 quadrado (PlayStation)
     glm::vec3 promptWorld{0.0f}; // onde a tecla "E" aparece
+    // estúdio do editor de animação: fundo escuro, sem céu nem névoa, grade no chão com os eixos
+    bool studio = false;
+    glm::vec3 studioCenter{0.0f};
 };
 
 class Renderer {
@@ -129,6 +133,10 @@ private:
     void createShadowMap();
 
     GraphicsSettings gs_;
+    float grassNear_ = 18.0f, grassFar_ = 24.0f;
+    glm::vec4 pushers_[8];
+    int pusherCount_ = 0;
+    float time_ = 0.0f;
     glm::mat4 cullVP_{1.0f}; // visão do passo atual (corta os blocos do mapa fora dela)
     void drawGlass(const RenderScene& s);
     void drawStains(const RenderScene& s);

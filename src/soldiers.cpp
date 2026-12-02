@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 namespace {
 
@@ -104,6 +105,8 @@ bool SoldierAssets::load(const std::string& root) {
     skeleton = Skeleton::makeFromRig(r);
     loadMixamoClip(root + "/Walking.fbx", skeleton, walk);
     loadMixamoClip(root + "/Running.fbx", skeleton, run);
+    loadMixamoClip(root + "/animation-teste/Head Hit.fbx", skeleton, hitA);
+    loadMixamoClip(root + "/animation-teste/Head Hit (1).fbx", skeleton, hitB);
     return true;
 }
 
@@ -115,7 +118,7 @@ float Squad::rnd() {
 }
 
 void Squad::init(const SoldierAssets* assets, const GunDef* gun, const std::vector<glm::vec3>& spawns,
-                 const std::vector<float>& yaws) {
+                 const std::vector<float>& yaws, const std::vector<glm::vec4>& targets) {
     assets_ = assets;
     gun_ = gun;
     soldiers.clear();
@@ -124,6 +127,14 @@ void Squad::init(const SoldierAssets* assets, const GunDef* gun, const std::vect
         s->anim.setClips(&assets->walk, &assets->run);
         s->home = spawns[i];
         s->homeYaw = yaws[i];
+        soldiers.push_back(std::move(s));
+    }
+    for (const glm::vec4& t : targets) {
+        auto s = std::make_unique<Soldier>(assets->skeleton);
+        s->anim.setClips(&assets->walk, &assets->run);
+        s->home = glm::vec3(t);
+        s->homeYaw = glm::radians(t.w);
+        s->passive = true;
         soldiers.push_back(std::move(s));
     }
     reset();
@@ -146,10 +157,58 @@ void Squad::reset() {
         s.pauseT = 0.5f + rnd();
         s.cover = 0;
         s.crouch = 0.0f;
+        s.hitClip = -1;
         s.searchT = rnd() * 0.5f;
         s.model = glm::translate(glm::mat4(1.0f), s.home) * glm::rotate(glm::mat4(1.0f), s.yaw, glm::vec3(0, 1, 0));
         pose(s, s.home + glm::vec3(std::sin(s.yaw), 1.5f, std::cos(s.yaw)) * 10.0f);
     }
+}
+
+// Reação a soco na cabeça. Análise dos clipes (30 qps): o golpe chega no quadro ~4, a cabeça vai para trás
+// (~30 cm) e para a direita dele, pico no quadro ~10 (0,33 s), e volta até o fim (~1,2 s). Head Hit torce o
+// peito para a esquerda; Head Hit (1) joga a cabeça de lado. Aqui entra só o que o clipe mudou desde o primeiro
+// quadro (aditivo por cima da pose de guarda com o fuzil); a coluna é espelhada quando o golpe vem do outro lado,
+// e um tranco procedural (mola) inclina o tronco para longe do punho. As mãos continuam no fuzil (IK depois).
+void Squad::applyHitReaction(const Soldier& s, Pose& p) const {
+    if (s.hitClip < 0 || !s.alive) return;
+    const MocapClip& c = s.hitClip == 0 ? assets_->hitA : assets_->hitB;
+    if (!c.valid()) return;
+    const int n = (int)c.frames.size();
+    float f = std::clamp(s.hitT / c.duration, 0.0f, 1.0f) * (n - 1);
+    int i0 = std::min((int)f, n - 1), i1 = std::min(i0 + 1, n - 1);
+    const Pose ft = blendPose(c.frames[i0], c.frames[i1], f - i0);
+    const Pose& f0 = c.frames.front();
+    const float w = glm::smoothstep(0.0f, 0.05f, s.hitT) * glm::smoothstep(0.0f, 0.3f, c.duration - s.hitT);
+    const bool mirror = s.hitSide < 0.0f;
+    const glm::quat id(1, 0, 0, 0);
+    for (int b = 0; b < kBodyBones; ++b) {
+        if ((b >= CLAV_L && b <= HAND_R)) continue; // braços: ficam segurando o fuzil
+        const bool spineBone = b <= HEAD;
+        glm::quat d = glm::inverse(f0.rot[b]) * ft.rot[b];
+        if (mirror && spineBone) d = glm::quat(d.w, d.x, -d.y, -d.z);
+        const float bw = w * (spineBone ? 1.0f : 0.6f);
+        p.rot[b] = glm::normalize(p.rot[b] * glm::slerp(id, d, bw));
+    }
+    glm::vec3 ro = ft.rootOffset - f0.rootOffset;
+    if (mirror) ro.x = -ro.x;
+    p.rootOffset += ro * w;
+    // tranco procedural: sobe rápido no impacto e volta como mola amortecida
+    const float t = s.hitT;
+    const float k = t < 0.12f ? glm::smoothstep(0.0f, 0.12f, t) : std::exp(-(t - 0.12f) * 4.0f) * std::cos((t - 0.12f) * 7.0f);
+    const float lean = 0.22f * k * s.hitSide; // + = cabeça para a direita dele (-x)
+    const glm::vec3 fwdAx(0, 0, 1);
+    p.rot[SPINE] = glm::normalize(glm::angleAxis(lean * 0.35f, fwdAx) * p.rot[SPINE]);
+    p.rot[CHEST] = glm::normalize(glm::angleAxis(lean * 0.45f, fwdAx) * p.rot[CHEST]);
+    p.rot[NECK] = glm::normalize(glm::angleAxis(lean * 0.6f, fwdAx) * glm::angleAxis(-0.25f * k, glm::vec3(1, 0, 0)) * p.rot[NECK]);
+    p.rot[HEAD] = glm::normalize(glm::angleAxis(lean * 0.5f, fwdAx) * glm::angleAxis(-0.2f * k, glm::vec3(1, 0, 0)) * p.rot[HEAD]);
+}
+
+void Squad::headHit(int i, int clip, float side) {
+    Soldier& s = *soldiers[i];
+    if (!s.alive) return;
+    s.hitClip = clip;
+    s.hitT = 0.0f;
+    s.hitSide = side < 0.0f ? -1.0f : 1.0f;
 }
 
 void Squad::pose(Soldier& s, const glm::vec3& aimWorld) {
@@ -161,6 +220,7 @@ void Squad::pose(Soldier& s, const glm::vec3& aimWorld) {
     applyCrouch(sk, p, s.crouch, s.crouch * 0.8f);
     if (s.hurt > 0.0f) p.rot[CHEST] = p.rot[CHEST] * glm::angleAxis(-0.35f * s.hurt, glm::vec3(1, 0, 0));
     applyRifleTorso(sk, p, aim, s.alive ? s.aimW : 0.0f);
+    applyHitReaction(s, p);
     applyRightHand(sk, p, handForGun(rifleHold(sk, p, g, aim, s.alive ? s.aimW : 0.0f, s.recoil), g), 1.0f);
     applySupportHand(sk, p, g, s.alive ? 1.0f : std::max(0.0f, 1.0f - s.deathT * 3.0f));
     setFingerCurl(sk, p, 1, 1.0f, 1.0f);
@@ -180,6 +240,11 @@ float Squad::update(World& w, const Player& pl, Weapon& fx, float dt) {
         Soldier& s = *soldiers[i];
         s.hurt = std::max(0.0f, s.hurt - dt * 4.0f);
         s.recoil = std::max(0.0f, s.recoil - dt * 7.0f);
+        if (s.hitClip >= 0) {
+            s.hitT += dt;
+            const MocapClip& hc = s.hitClip == 0 ? assets_->hitA : assets_->hitB;
+            if (s.hitT >= hc.duration) s.hitClip = -1;
+        }
 
         if (!s.alive) { // ragdoll: cai de verdade, batendo no chão e nas caixas
             s.deathT += dt;
@@ -198,7 +263,7 @@ float Squad::update(World& w, const Player& pl, Weapon& fx, float dt) {
         const float dist = glm::length(toP);
         glm::vec3 fwd(std::sin(s.yaw), 0.0f, std::cos(s.yaw));
         bool inView = s.alert || dist < 5.0f || glm::dot(glm::normalize(glm::vec3(toP.x, 0.0f, toP.z)), fwd) > 0.2f;
-        bool visible = pl.alive && dist < 45.0f && inView && w.raycast(eye, toP / dist, dist) >= dist - 0.4f;
+        bool visible = !s.passive && pl.alive && dist < 45.0f && inView && w.raycast(eye, toP / dist, dist) >= dist - 0.4f;
         if (visible) {
             if (!s.alert) s.seenT = 0.0f;
             s.alert = true;
@@ -409,7 +474,7 @@ bool Squad::damage(int i, float amount, const glm::vec3& shotDir, const glm::vec
     if (!s.alive) return false;
     s.health -= amount;
     s.hurt = 1.0f;
-    s.alert = true; // levou tiro: sabe onde o jogador está
+    s.alert = !s.passive; // levou tiro: sabe onde o jogador está
     s.lastSeen = shooterPos;
     s.lostT = 0.0f;
     if (s.health > 0.0f) return false;

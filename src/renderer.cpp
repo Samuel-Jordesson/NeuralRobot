@@ -445,6 +445,8 @@ void Renderer::resize(int width, int height) {
 void Renderer::applySettings(const GraphicsSettings& gs) {
     octoNear_ = gs.treeDetailDist;
     octoFar_ = gs.treeDetailDist + 10.0f;
+    grassNear_ = gs.grassDetailDist;
+    grassFar_ = gs.grassDetailDist + 6.0f;
     bool targets = gs.msaa != gs_.msaa || gs.renderScale != gs_.renderScale;
     bool shadow = gs.shadowRes != shadowRes_ || gs.shadowCascades != shadowLayers_;
     bool env = gs.clouds != gs_.clouds || gs.cloudCoverage != gs_.cloudCoverage;
@@ -836,7 +838,7 @@ void Renderer::drawGlass(const RenderScene& s) {
 
 void Renderer::drawWorld(Shader& sh, const RenderScene& s, Pass pass) {
     bool color = pass == Pass::Color;
-    if (pass != Pass::Shadow) {
+    if (pass != Pass::Shadow && !s.studio) {
         if (color) sh.set("uMaterial", s.vista ? 9 : 0); // com fundo de morros: chão de campo (a pintura vai por cima)
         sh.set("uModel", glm::mat4(1.0f));
         plane_.draw();
@@ -894,6 +896,11 @@ void Renderer::drawWorld(Shader& sh, const RenderScene& s, Pass pass) {
 void Renderer::drawSkinned(Shader& sh, const CharacterModel& m, const glm::mat4& model, const glm::mat4* bones,
                            bool material) {
     sh.set("uModel", model);
+    sh.set("uBendCount", m.grass ? pusherCount_ : 0);
+    if (m.grass && pusherCount_ > 0) { // grama: dobra em volta de quem passa
+        sh.set("uTime", time_);
+        for (int i = 0; i < pusherCount_; ++i) sh.set(("uPushers[" + std::to_string(i) + "]").c_str(), pushers_[i]);
+    }
     // objetos parados usam sempre os ossos identidade: só envia quando o shader estava com outros
     if (bones != identityBones_) {
         sh.setMat4Array("uBones", bones, BONE_COUNT);
@@ -1078,8 +1085,8 @@ void Renderer::drawScene(Shader& worldSh, Shader& skinSh, const RenderScene& s, 
         const RenderScene::Prop& p = s.props[idx];
         // árvore longe: impostor; na faixa de troca os dois, em pontilhado complementar
         if (octoOn_ && p.mesh->impostor && octo_.count(p.mesh)) {
-            float f = octoFar_ > octoNear_ ? glm::clamp((dist - octoNear_) / (octoFar_ - octoNear_), 0.0f, 1.0f)
-                                           : (dist >= octoNear_ ? 1.0f : 0.0f);
+            const float nr = p.mesh->grass ? grassNear_ : octoNear_, fr = p.mesh->grass ? grassFar_ : octoFar_;
+            float f = fr > nr ? glm::clamp((dist - nr) / (fr - nr), 0.0f, 1.0f) : (dist >= nr ? 1.0f : 0.0f);
             f = f * f * (3.0f - 2.0f * f);
             if (pass == Pass::Shadow) f = f >= 0.5f ? 1.0f : 0.0f; // sombra: um ou outro
             propFade_[idx] = f;
@@ -1248,6 +1255,27 @@ void Renderer::drawFx(const std::vector<FxVertex>& v) {
 }
 
 void Renderer::drawEffects(const RenderScene& s) {
+    if (s.studio) { // grade do chão: linha a cada metro, mais forte a cada 5; eixo X vermelho, Z verde
+        std::vector<FxVertex> v;
+        const glm::vec3 c = s.studioCenter + glm::vec3(0.0f, 0.004f, 0.0f);
+        const int N = 20;
+        for (int i = -N; i <= N; ++i) {
+            if (i == 0) continue;
+            float k = (i % 5 == 0) ? 0.11f : 0.05f, w = (i % 5 == 0) ? 0.008f : 0.005f;
+            glm::vec4 col(k, k, k * 1.05f, 1.0f);
+            pushStreak(v, c + glm::vec3(-N, 0, i), c + glm::vec3(N, 0, i), w, s.camPos, col, 5.0f);
+            pushStreak(v, c + glm::vec3(i, 0, -N), c + glm::vec3(i, 0, N), w, s.camPos, col, 5.0f);
+        }
+        pushStreak(v, c + glm::vec3(-N, 0, 0), c + glm::vec3(N, 0, 0), 0.012f, s.camPos, glm::vec4(0.30f, 0.04f, 0.05f, 1), 5.0f);
+        pushStreak(v, c + glm::vec3(0, 0, -N), c + glm::vec3(0, 0, N), 0.012f, s.camPos, glm::vec4(0.12f, 0.24f, 0.03f, 1), 5.0f);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE);
+        fx_.use();
+        fx_.set("uViewProj", s.proj * s.view);
+        drawFx(v);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDisable(GL_BLEND);
+    }
     if (s.weapon) drawWeaponFx(s, *s.weapon);
     if (s.enemyWeapon) drawWeaponFx(s, *s.enemyWeapon);
 }
@@ -1305,6 +1333,44 @@ void Renderer::drawWeaponFx(const RenderScene& s, const Weapon& w) {
         float head = std::min(t.traveled, t.dist), tail = std::max(0.0f, t.traveled - 2.0f);
         if (head - tail < 0.01f) continue;
         pushStreak(verts, t.from + t.dir * tail, t.from + t.dir * head, 0.006f, s.camPos, glm::vec4(7.0f, 5.5f, 3.0f, 1.0f), 2.0f);
+    }
+    // raio do braço: relâmpago (deslocamento do ponto do meio + galhos), refeito ~30x/s para tremer
+    for (size_t bi = 0; bi < w.beams.size(); ++bi) {
+        const Beam& b = w.beams[bi];
+        float life = 1.0f - b.age / 0.25f;
+        uint32_t seed = (uint32_t)bi * 7919u + (uint32_t)(s.time * 30.0f) * 104729u + 17u;
+        auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return ((seed >> 8) & 0xFFFF) / 65535.0f * 2.0f - 1.0f; };
+        auto bolt = [&](glm::vec3 a, glm::vec3 c, float amp, int depth, float width, float bright, int branches, auto&& self) -> void {
+            std::vector<glm::vec3> pts{a, c};
+            glm::vec3 d = glm::normalize(c - a);
+            glm::vec3 u = glm::normalize(glm::cross(d, std::fabs(d.y) < 0.9f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0)));
+            glm::vec3 v = glm::cross(d, u);
+            for (int k = 0; k < depth; ++k, amp *= 0.55f) {
+                std::vector<glm::vec3> n;
+                for (size_t q = 0; q + 1 < pts.size(); ++q) {
+                    n.push_back(pts[q]);
+                    n.push_back((pts[q] + pts[q + 1]) * 0.5f + (u * rnd() + v * rnd()) * amp);
+                }
+                n.push_back(pts.back());
+                pts.swap(n);
+            }
+            glm::vec4 col(1.4f * bright, 2.6f * bright, 7.0f * bright, life);
+            for (size_t q = 0; q + 1 < pts.size(); ++q) pushStreak(verts, pts[q], pts[q + 1], width, s.camPos, col, 4.0f);
+            for (int k = 0; k < branches; ++k) { // galhos: saem de um ponto do raio e somem
+                size_t at = (size_t)((rnd() * 0.5f + 0.5f) * 0.85f * (pts.size() - 1));
+                glm::vec3 from = pts[at];
+                float len = glm::length(c - a) * (0.08f + 0.12f * (rnd() * 0.5f + 0.5f));
+                glm::vec3 dir = glm::normalize(d + (u * rnd() + v * rnd()) * 0.5f);
+                self(from, from + dir * len, len * 0.25f, std::max(2, depth - 2), width * 0.6f, bright * 0.45f, 0, self);
+            }
+        };
+        float L = glm::length(b.to - b.from);
+        bolt(b.from, b.to, std::min(L * 0.05f, 0.5f), 7, 0.09f, 1.0f, 3 + (int)(L / 6.0f), bolt);
+        bolt(b.from, b.to, std::min(L * 0.05f, 0.6f), 6, 0.05f, 0.35f, 0, bolt); // segundo fio, mais fraco
+        // clarão na mão e no impacto
+        glm::vec3 rx = camRight, ry = camUp;
+        pushQuad(verts, b.from, rx * 0.22f, ry * 0.22f, glm::vec4(2.0f, 4.0f, 10.0f, life), 3.0f, false);
+        pushQuad(verts, b.to, rx * 0.45f, ry * 0.45f, glm::vec4(2.0f, 4.0f, 10.0f, life), 3.0f, false);
     }
     if (w.flashTime > 0.0f) {
         float k = w.flashTime / 0.05f;
@@ -1364,6 +1430,9 @@ void Renderer::drawHud(const RenderScene& s) {
 }
 
 void Renderer::render(const RenderScene& s, float dt, GLuint targetFbo) {
+    pusherCount_ = std::min((int)s.pushers.size(), 8);
+    for (int i = 0; i < pusherCount_; ++i) pushers_[i] = s.pushers[i];
+    time_ = s.time;
     const glm::mat4 vp = s.proj * s.view;
     const glm::mat4 invVP = glm::inverse(vp);
     const float skyFogDist = 700.0f;
@@ -1498,7 +1567,9 @@ void Renderer::render(const RenderScene& s, float dt, GLuint targetFbo) {
     // --- 4) cena em HDR com MSAA
     glBindFramebuffer(GL_FRAMEBUFFER, msFbo_);
     glViewport(0, 0, rw_, rh_);
+    if (s.studio) glClearColor(0.022f, 0.023f, 0.026f, 1.0f); // cinza escuro (como o Blender)
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glClearColor(0, 0, 0, 0);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
     drawScene(world_, skinned_, s, Pass::Color, vp);
@@ -1508,13 +1579,15 @@ void Renderer::render(const RenderScene& s, float dt, GLuint targetFbo) {
     // céu só onde não há geometria
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_FALSE);
-    sky_.use();
-    setLightingUniforms(sky_, s);
-    sky_.set("uCapture", 0);
-    sky_.set("uCloudSunColor", cloudSunColor_);
-    sky_.set("uInvViewProj", invVP);
-    sky_.set("uSunDisk", 45.0f);
-    fullscreen();
+    if (!s.studio) {
+        sky_.use();
+        setLightingUniforms(sky_, s);
+        sky_.set("uCapture", 0);
+        sky_.set("uCloudSunColor", cloudSunColor_);
+        sky_.set("uInvViewProj", invVP);
+        sky_.set("uSunDisk", 45.0f);
+        fullscreen();
+    }
     glDepthMask(GL_TRUE);
 
     // pintura nos modelos, vidro (portas) e efeitos transparentes (testam profundidade, não escrevem)
@@ -1532,7 +1605,7 @@ void Renderer::render(const RenderScene& s, float dt, GLuint targetFbo) {
     // --- 5) luz volumétrica (meia resolução) e névoa
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, preDepth_);
-    if (gs_.volumetric) {
+    if (gs_.volumetric && !s.studio) {
         glBindFramebuffer(GL_FRAMEBUFFER, volFbo_);
         glViewport(0, 0, std::max(1, rw_ / 2), std::max(1, rh_ / 2));
         volumetric_.use();
@@ -1561,6 +1634,7 @@ void Renderer::render(const RenderScene& s, float dt, GLuint targetFbo) {
     fogComp_.set("uInvViewProj", invVP);
     fogComp_.set("uProj", s.proj);
     fogComp_.set("uSkyFogDist", skyFogDist);
+    fogComp_.set("uStudio", s.studio ? 1 : 0);
     fullscreen();
 
     g_prof.mark("nevoa");

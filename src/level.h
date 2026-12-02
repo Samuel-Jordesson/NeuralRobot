@@ -1,6 +1,7 @@
 #pragma once
 #include "arena.h"
 #include "character_model.h"
+#include "edit_mesh.h"
 #include "cloth.h"
 #include "physics.h"
 #include "renderer.h"
@@ -16,6 +17,11 @@
 enum SceneId { SceneTest = 0, SceneOfficial = 1, SceneCasa = 2, SceneCount };
 const char* sceneName(int id);
 const char* sceneFile(int id); // levels/<nome>.txt (salvo pelo editor livre)
+// Cenas criadas pelo usuário (ids a partir de SceneCount), registradas em levels/cenas.txt.
+int sceneCount();
+void loadUserScenes(const std::string& root);
+int addUserScene(const std::string& name);   // devolve o id novo
+bool removeUserScene(int id);                 // apaga os arquivos dela; os ids depois dela descem 1
 std::string scenePaintFile(int id);   // levels/<nome>_pintura.png
 std::string sceneTerrainFile(int id); // levels/<nome>_relevo.bin
 
@@ -68,6 +74,20 @@ struct StainPlace {
 // Luz posta pelo editor (os tipos do Blender + ambiente): pontual (para todo lado), spot (cone),
 // ambiente (clareia por igual tudo dentro do raio, sem direção: bom para salas escuras), sol
 // (direcional, vale para o cenário todo) e área (painel que ilumina para a frente).
+// Forma feita no editor (cubo, esfera, pirâmide) com malha editável (vértices, extrusão, bevel).
+struct ShapePlace {
+    std::string name;
+    glm::vec3 pos{0.0f};
+    glm::vec3 rot{0.0f};   // graus (X, Y, Z)
+    glm::vec3 scale{1.0f};
+    glm::vec3 color{0.75f, 0.75f, 0.78f};
+    float rough = 0.6f, metal = 0.0f;
+    bool smooth = false;   // sombreamento suave (esfera)
+    bool collide = true;
+    EditMesh mesh;
+    glm::mat4 matrix() const;
+};
+
 struct LightPlace {
     enum Type { Point = 0, Spot = 1, Ambient = 2, Sun = 3, Area = 4 };
     int type = Point;
@@ -96,6 +116,8 @@ struct LevelLayout {
     std::vector<ClothPlace> cloths;                           // tecidos (cortinas, toalhas, bandeiras)
     std::vector<glm::vec3> spawns;                            // inimigos
     std::vector<float> spawnYaw;
+    std::vector<ShapePlace> shapes; // formas do editor
+    std::vector<glm::vec4> targets; // soldado parado (não atira nem reage) para treinar socos: x, y, z, rumo (graus)
     std::vector<glm::vec4> robots; // robôs que patrulham: x, y, z, rumo (graus)
     std::vector<std::pair<glm::vec4, int>> mannequins; // boneco parado com roupa: x, y, z, rumo (graus); 0 casaco, 1 chapéu
     std::map<int, std::pair<glm::vec3, float>> guns;          // arma i posta no chão pelo editor (posição, giro)
@@ -142,9 +164,11 @@ struct AssetLibrary {
     enum Collision { None = 0, Solid = 1, Physics = 2 }; // atravessa / parado e sólido / cai e é empurrado
     std::map<std::string, int> collision;
     int collisionOf(const std::string& rel) const {
+        // grama e plantas: sempre atravessa (o corpo passa por dentro e elas se dobram)
+        if (rel.find("assets/plantas/") != std::string::npos || rel.find("grama") != std::string::npos) return None;
         auto it = collision.find(rel.substr(0, rel.rfind('#'))); // parte de um arquivo: vale a do arquivo
         if (it != collision.end()) return it->second;
-        return rel.find("assets/plantas/") != std::string::npos ? None : Solid; // plantas do pincel: atravessa
+        return rel.find("assets/plantas/") != std::string::npos || rel.find("grama") != std::string::npos ? None : Solid; // plantas e grama: atravessa
     }
     void loadConfig();
     bool saveConfig() const;
@@ -179,6 +203,8 @@ void defaultOfficialLayout(LevelLayout& L);
 
 // Cenário de teste: mapa de blocos, arena, mesas (props "mesa1"/"mesa2").
 Arena buildTestScene(World& w, LevelLayout& L, std::vector<Table>& tables);
+// Cena nova do usuário: chão liso e vazio (só o que for posto no editor).
+Arena buildEmptyScene(World& w, LevelLayout& L);
 
 // Cenário oficial (Novomapa.glb, montado no Blender): o personagem começa no corredor e as portas
 // levam às salas; os inimigos ficam na sala do fundo.

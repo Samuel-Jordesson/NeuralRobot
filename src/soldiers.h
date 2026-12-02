@@ -17,6 +17,7 @@ struct SoldierAssets {
     Skeleton skeleton;
     CharacterModel model;
     MocapClip walk, run;
+    MocapClip hitA, hitB; // reação a soco na cabeça (Head Hit / Head Hit (1))
     bool load(const std::string& root);
 };
 
@@ -51,6 +52,9 @@ struct Soldier {
     bool popped = false;          // levantado atirando
 
     // luta: seguro pela mão do jogador (não anda nem atira; o corpo vai até holdPos)
+    int hitClip = -1;           // reação a soco: 0 = Head Hit, 1 = Head Hit (1); -1 = nenhuma
+    float hitT = 0.0f, hitSide = 1.0f; // tempo no clipe; +1 = golpe veio pela esquerda dele (cabeça vai p/ direita)
+    bool passive = false; // alvo de treino: fica parado, não vê, não atira
     bool grabbed = false;
     glm::vec3 holdPos{0.0f};
 };
@@ -70,7 +74,7 @@ public:
     };
 
     void init(const SoldierAssets* assets, const GunDef* gun, const std::vector<glm::vec3>& spawns,
-              const std::vector<float>& yaws);
+              const std::vector<float>& yaws, const std::vector<glm::vec4>& targets = {});
     void reset(); // todos vivos de novo nos lugares iniciais
     // Retorna o dano que o jogador levou neste quadro. Os tiros saem em 'fx'.
     float update(World& w, const Player& pl, Weapon& fx, float dt);
@@ -79,6 +83,8 @@ public:
     // Retorna true se esse tiro matou.
     bool damage(int i, float amount, const glm::vec3& shotDir, const glm::vec3& shooterPos, const glm::vec3& hitPoint);
     // Soco que derruba: o corpo vira ragdoll com essa velocidade (todo ele) e o impulso no ponto do golpe.
+    // soco na cabeça: toca a reação (clip 0/1) inclinando para o lado oposto ao golpe
+    void headHit(int i, int clip, float side);
     void knockout(int i, const glm::vec3& bodyVel, const glm::vec3& impulse, const glm::vec3& hitPoint);
     int aliveCount() const;
     std::vector<glm::vec3> alivePositions() const;
@@ -89,6 +95,7 @@ public:
 
 private:
     void pose(Soldier& s, const glm::vec3& aimWorld);
+    void applyHitReaction(const Soldier& s, Pose& p) const;
     float rnd();
     const SoldierAssets* assets_ = nullptr;
     const GunDef* gun_ = nullptr;

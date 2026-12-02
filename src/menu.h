@@ -29,6 +29,7 @@ struct CombatHud {
     bool inArena = false, dead = false;
     bool coverHint = false, inCover = false; // dá para pegar cobertura / está nela
     float nextWave = -1.0f; // >= 0: arena limpa, segundos até a próxima onda
+    float x0 = 0, y0 = 0, x1 = -1, y1 = -1; // área do jogo na janela (x1 < 0 = janela inteira); no editor é a vista
 };
 void drawCombatHud(const CombatHud& h);
 
