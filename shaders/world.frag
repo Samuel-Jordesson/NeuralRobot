@@ -40,7 +40,10 @@ void main() {
     float rough;
     float metal = 0.0;
 
-    if (uMaterial == 3) {
+    if (uMaterial == 10) { // chão do estúdio: cinza fosco, sem reflexo
+        albedo = uColor;
+        rough = 1.0;
+    } else if (uMaterial == 3) {
         albedo = uColor;
         rough = 0.3;
         metal = 1.0;

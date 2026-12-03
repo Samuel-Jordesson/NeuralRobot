@@ -188,6 +188,176 @@ void AnimEditor::setRootKey(float t, const glm::vec3& p) {
     dirty_ = true;
 }
 
+// Deslocamento pelos pés: o pé que está apoiado (o mais baixo, perto do chão) não escorrega no
+// mundo, então o corpo anda o contrário do que esse pé andou em relação a ele.
+void AnimEditor::setInPlace(bool on) {
+    if (!sk_) return;
+    const Skeleton& sk = *sk_;
+    if (on) {
+        for (auto& k : clip_.root) { k.p.x = 0.0f; k.p.z = 0.0f; }
+        inPlace_ = true;
+        dirty_ = true;
+        status_ = "In place: a animação fica parada no lugar";
+        return;
+    }
+    // Animação de vídeo: usa o esqueleto verde (o que a IA viu na imagem). O quadril parado na imagem
+    // = personagem parado; andou para o lado na imagem = anda para o lado; ficou maior = chegou perto.
+    if (root2D(sk)) return;
+    const float fps = 30.0f;
+    const int n = std::max(2, (int)std::ceil(clip_.length * fps) + 1);
+    std::vector<float> ts(n), ys(n), low[2];
+    std::vector<glm::vec2> foot[2];
+    for (int s = 0; s < 2; ++s) { low[s].resize(n); foot[s].resize(n); }
+    for (int i = 0; i < n; ++i) {
+        ts[i] = std::min(clip_.length, i / fps);
+        Pose p = clip_.sample(ts[i]);
+        ys[i] = p.rootOffset.y;
+        p.rootOffset = glm::vec3(0.0f, p.rootOffset.y, 0.0f);
+        glm::mat4 G[BONE_COUNT];
+        computeGlobals(sk, p, G);
+        for (int s = 0; s < 2; ++s) {
+            const int fb = s == 0 ? FOOT_L : FOOT_R;
+            glm::vec3 a = glm::vec3(G[fb][3]), tip = glm::vec3(G[fb] * glm::vec4(sk.tail[fb] - sk.joint[fb], 1.0f));
+            low[s][i] = std::min(a.y, tip.y) + p.rootOffset.y;
+            foot[s][i] = glm::vec2((a.x + tip.x) * 0.5f, (a.z + tip.z) * 0.5f);
+        }
+    }
+    float ground = 1e9f;
+    for (int i = 0; i < n; ++i) ground = std::min({ground, low[0][i], low[1][i]});
+    std::vector<glm::vec2> R(n, glm::vec2(0.0f));
+    float travelled = 0.0f;
+    for (int i = 1; i < n; ++i) {
+        // peso de apoio: o pé mais baixo leva; os dois no chão dividem; no ar (pulo) segue a velocidade de antes
+        float hl = low[0][i] - ground, hr = low[1][i] - ground;
+        float wl = glm::clamp(0.5f + (hr - hl) / 0.04f, 0.0f, 1.0f);
+        float onGround = glm::clamp(1.0f - (std::min(hl, hr) - 0.06f) / 0.06f, 0.0f, 1.0f);
+        glm::vec2 dl = foot[0][i] - foot[0][i - 1], dr = foot[1][i] - foot[1][i - 1];
+        glm::vec2 d = -(dl * wl + dr * (1.0f - wl));
+        glm::vec2 prev = i >= 2 ? R[i - 1] - R[i - 2] : glm::vec2(0.0f);
+        d = d * onGround + prev * (1.0f - onGround);
+        R[i] = R[i - 1] + d;
+        travelled += glm::length(d);
+    }
+    // suaviza um pouco (tira o tremido da detecção)
+    std::vector<glm::vec2> S = R;
+    for (int i = 1; i + 1 < n; ++i) S[i] = (R[i - 1] + R[i] * 2.0f + R[i + 1]) * 0.25f;
+    clip_.root.clear();
+    for (int i = 0; i < n; ++i) clip_.root.push_back({ts[i], glm::vec3(S[i].x, ys[i], S[i].y)});
+    inPlace_ = false;
+    dirty_ = true;
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "Deslocamento pelos pés: %.2f m para a frente, %.2f m para o lado (andou %.2f m no total)",
+                  S.back().y, S.back().x, travelled);
+    status_ = buf;
+}
+
+bool AnimEditor::root2D(const Skeleton& sk) {
+    std::vector<std::vector<glm::vec3>> ov;
+    float ovFps = 0.0f;
+    {
+        std::ifstream in(root_ + "/anims/video/" + clip_.name + ".txt.2d");
+        int n = 0;
+        if (!(in >> ovFps >> n) || ovFps <= 0.0f) return false;
+        std::string rest;
+        std::getline(in, rest);
+        for (int i = 0; i < n; ++i) {
+            std::vector<glm::vec3> P(33);
+            for (auto& q : P) in >> q.x >> q.y >> q.z;
+            if (!in) break;
+            ov.push_back(std::move(P));
+        }
+    }
+    const int N = (int)ov.size();
+    if (N < 4) return false;
+    float aspect = 16.0f / 9.0f; // largura / altura do vídeo
+    if (float a = vidAspect(); a > 0.0f) aspect = a;
+    // tamanho do corpo na imagem (em alturas de quadro): tronco e pernas, o que estiver mais visível
+    glm::mat4 G0[BONE_COUNT];
+    computeGlobals(sk, Pose(), G0);
+    const float torsoM = glm::length(glm::vec3(G0[NECK][3]) - glm::vec3(G0[HIPS][3]));
+    const float legM = glm::length(glm::vec3(G0[THIGH_L][3]) - glm::vec3(G0[SHIN_L][3])) +
+                       glm::length(glm::vec3(G0[SHIN_L][3]) - glm::vec3(G0[FOOT_L][3]));
+    auto img = [&](const glm::vec3& q) { return glm::vec2(q.x * aspect, q.y); }; // unidades = altura do quadro
+    std::vector<glm::vec2> hip(N);
+    std::vector<float> mPerUnit(N), ok(N);
+    for (int i = 0; i < N; ++i) {
+        const auto& P = ov[i];
+        glm::vec2 h = (img(P[23]) + img(P[24])) * 0.5f, sh = (img(P[11]) + img(P[12])) * 0.5f;
+        hip[i] = h;
+        float vis = std::min({P[23].z, P[24].z, P[11].z, P[12].z});
+        float torso = glm::length(sh - h);
+        float est = torso > 1e-3f ? torsoM / torso : 0.0f;
+        // pernas inteiras visíveis: média com a medida delas (mais estável)
+        float lv = std::min({P[23].z, P[25].z, P[27].z, P[24].z, P[26].z, P[28].z});
+        float leg = 0.5f * (glm::length(img(P[25]) - img(P[23])) + glm::length(img(P[27]) - img(P[25])) +
+                            glm::length(img(P[26]) - img(P[24])) + glm::length(img(P[28]) - img(P[26])));
+        if (lv > 0.6f && leg > 1e-3f) est = est > 0.0f ? 0.5f * (est + legM / leg) : legM / leg;
+        mPerUnit[i] = est;
+        ok[i] = vis > 0.5f && est > 0.0f ? 1.0f : 0.0f;
+    }
+    // buracos: repete o último bom
+    int first = -1;
+    for (int i = 0; i < N; ++i) if (ok[i]) { first = i; break; }
+    if (first < 0) return false;
+    for (int i = 0; i < N; ++i) {
+        int j = ok[i] ? i : (i < first ? first : i - 1);
+        if (!ok[i]) { hip[i] = hip[j]; mPerUnit[i] = mPerUnit[j]; }
+    }
+    // escala muda devagar (mediana em ~1 s): é a distância até a câmera
+    auto median = [&](const std::vector<float>& v, int r) {
+        std::vector<float> o(v.size());
+        for (int i = 0; i < (int)v.size(); ++i) {
+            std::vector<float> w;
+            for (int k = std::max(0, i - r); k <= std::min((int)v.size() - 1, i + r); ++k) w.push_back(v[k]);
+            std::nth_element(w.begin(), w.begin() + w.size() / 2, w.end());
+            o[i] = w[w.size() / 2];
+        }
+        return o;
+    };
+    const int R1 = std::max(2, (int)std::lround(ovFps * 0.5f));
+    std::vector<float> mpu = median(mPerUnit, R1);
+    std::vector<float> hx(N), hy(N);
+    for (int i = 0; i < N; ++i) { hx[i] = hip[i].x; hy[i] = hip[i].y; }
+    hx = median(hx, 2);
+    // distância até a câmera ~ metros por unidade / (2 tan(fov/2)); fov vertical ~ 45°
+    const float k = 1.0f / (2.0f * std::tan(glm::radians(22.5f)));
+    std::vector<glm::vec2> R(N);
+    for (int i = 0; i < N; ++i) {
+        float dist = mpu[i] * k;
+        R[i] = glm::vec2((hx[i] - hx[first]) * mpu[i], -(dist - mpu[first] * k));
+    }
+    // zona morta: mexidinhas menores que 3 cm (tremido da detecção) não andam
+    std::vector<glm::vec2> S(N);
+    S[0] = R[0];
+    for (int i = 1; i < N; ++i) {
+        glm::vec2 d = R[i] - S[i - 1];
+        float l = glm::length(d);
+        S[i] = l > 0.03f ? S[i - 1] + d * ((l - 0.03f) / l) : S[i - 1];
+    }
+    for (int it = 0; it < 2; ++it) {
+        std::vector<glm::vec2> T = S;
+        for (int i = 1; i + 1 < N; ++i) T[i] = (S[i - 1] + S[i] * 2.0f + S[i + 1]) * 0.25f;
+        S = T;
+    }
+    // chaves: no tempo da animação (quadro i do 2D = i / fps)
+    std::vector<AnimClip::RootKey> keys;
+    for (int i = 0; i < N; ++i) {
+        float t = i / ovFps;
+        if (t > clip_.length + 1e-3f) break;
+        Pose p = clip_.sample(t);
+        keys.push_back({t, glm::vec3(S[i].x, p.rootOffset.y, S[i].y)});
+    }
+    if (keys.size() < 2) return false;
+    clip_.root = keys;
+    inPlace_ = false;
+    dirty_ = true;
+    char buf[200];
+    std::snprintf(buf, sizeof buf, "Deslocamento pelo esqueleto do vídeo: %.2f m para o lado, %.2f m para a frente/trás (câmera parada)",
+                  keys.back().p.x, keys.back().p.z);
+    status_ = buf;
+    return true;
+}
+
 void AnimEditor::keyAll(const Skeleton&) {
     for (int b = 0; b < BONE_COUNT; ++b) setBoneKey(b, time_, pose_.rot[b]);
     setRootKey(time_, pose_.rootOffset);
@@ -245,20 +415,74 @@ void AnimEditor::update(GLFWwindow* win, float dt, const Skeleton& sk, glm::mat4
     lastMx_ = mx;
     lastMy_ = my;
 
-    // câmera: botão direito gira em volta, rodinha aproxima, botão do meio arrasta
-    static bool orbiting = false, panning = false;
+    // câmera como no Blender: botão do meio gira em volta, Shift + meio arrasta, Ctrl + meio aproxima,
+    // rodinha aproxima; Alt + esquerdo também gira (notebook). Botão direito segurado: voa com WASD/QE
+    // (Shift rápido). Teclado numérico 1/3/7 frente/lado/cima (Ctrl = do outro lado), 4/6/8/2 giram,
+    // F ou . do teclado numérico foca no personagem, Home volta ao começo.
+    static bool orbiting = false, panning = false, zooming = false;
+    const bool shiftK = glfwGetKey(win, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
+    const bool ctrlK = glfwGetKey(win, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS;
+    const bool altK = glfwGetKey(win, GLFW_KEY_LEFT_ALT) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_RIGHT_ALT) == GLFW_PRESS;
+    static bool altLmb = false;
+    if (lmb && altK && inView && !altLmb) altLmb = true;
+    if (!lmb) altLmb = false;
+    if (mmb && !mmbWas_ && inView) {
+        panning = shiftK;
+        zooming = ctrlK && !shiftK;
+        orbiting = !panning && !zooming;
+    }
     if (rmb && !rmbWas_ && inView) orbiting = true;
-    if (!rmb) orbiting = false;
-    if (mmb && !mmbWas_ && inView) panning = true;
-    if (!mmb) panning = false;
+    if (!mmb && !rmb) orbiting = panning = zooming = false;
+    if (altLmb) orbiting = true;
     if (orbiting) {
         camYaw_ -= dx * 0.006f;
-        camPitch_ = std::clamp(camPitch_ + dy * 0.006f, -1.3f, 1.3f);
+        camPitch_ = std::clamp(camPitch_ + dy * 0.006f, -1.55f, 1.55f);
     }
-    if (inView && io.MouseWheel != 0.0f) camDist_ = std::clamp(camDist_ * std::pow(0.88f, io.MouseWheel), 0.6f, 25.0f);
+    if (zooming) camDist_ = std::clamp(camDist_ * std::pow(1.01f, dy), 0.2f, 60.0f);
+    if (inView && io.MouseWheel != 0.0f && !rmb) camDist_ = std::clamp(camDist_ * std::pow(0.88f, io.MouseWheel), 0.2f, 60.0f);
     glm::vec3 fwd(std::cos(camPitch_) * std::sin(camYaw_), -std::sin(camPitch_), std::cos(camPitch_) * std::cos(camYaw_));
     glm::vec3 right = glm::normalize(glm::cross(fwd, glm::vec3(0, 1, 0))), up = glm::cross(right, fwd);
     if (panning) target_ += (-right * dx + up * dy) * camDist_ * 0.0016f;
+    static float flySpeed = 2.5f;
+    if (rmb && !io.WantTextInput) { // voar (como o modo de navegação do Blender/Unreal)
+        if (inView && io.MouseWheel != 0.0f) flySpeed = std::clamp(flySpeed * std::pow(1.25f, io.MouseWheel), 0.3f, 30.0f);
+        float v = flySpeed * dt * (shiftK ? 3.0f : 1.0f);
+        auto k = [&](int key) { return glfwGetKey(win, key) == GLFW_PRESS; };
+        glm::vec3 mv(0.0f);
+        if (k(GLFW_KEY_W)) mv += fwd;
+        if (k(GLFW_KEY_S)) mv -= fwd;
+        if (k(GLFW_KEY_D)) mv += right;
+        if (k(GLFW_KEY_A)) mv -= right;
+        if (k(GLFW_KEY_E)) mv.y += 1.0f;
+        if (k(GLFW_KEY_Q)) mv.y -= 1.0f;
+        target_ += mv * v;
+    }
+    if (!io.WantTextInput && !rmb) {
+        static bool was[400] = {};
+        auto hit = [&](int key) {
+            bool d = glfwGetKey(win, key) == GLFW_PRESS, p = d && !was[key];
+            was[key] = d;
+            return p;
+        };
+        const float H = 1.5707963f;
+        if (hit(GLFW_KEY_KP_1)) { camYaw_ = ctrlK ? 0.0f : 3.14159f; camPitch_ = 0.0f; }
+        if (hit(GLFW_KEY_KP_3)) { camYaw_ = ctrlK ? H : -H; camPitch_ = 0.0f; }
+        if (hit(GLFW_KEY_KP_7)) { camPitch_ = ctrlK ? -1.55f : 1.55f; }
+        if (hit(GLFW_KEY_KP_4)) camYaw_ += 0.2618f;
+        if (hit(GLFW_KEY_KP_6)) camYaw_ -= 0.2618f;
+        if (hit(GLFW_KEY_KP_8)) camPitch_ = std::clamp(camPitch_ - 0.2618f, -1.55f, 1.55f);
+        if (hit(GLFW_KEY_KP_2)) camPitch_ = std::clamp(camPitch_ + 0.2618f, -1.55f, 1.55f);
+        if (hit(GLFW_KEY_KP_ADD)) camDist_ = std::max(0.2f, camDist_ * 0.8f);
+        if (hit(GLFW_KEY_KP_SUBTRACT)) camDist_ = std::min(60.0f, camDist_ * 1.25f);
+        if (hit(GLFW_KEY_F) | hit(GLFW_KEY_KP_DECIMAL)) { // foca no personagem (onde ele está agora)
+            target_ = glm::vec3(pose_.rootOffset.x, 1.0f, pose_.rootOffset.z);
+            camDist_ = 3.2f;
+        }
+        if (hit(GLFW_KEY_HOME)) { target_ = glm::vec3(0, 1, 0); camYaw_ = 3.14159f * 0.8f; camPitch_ = 0.25f; camDist_ = 3.2f; }
+        fwd = glm::vec3(std::cos(camPitch_) * std::sin(camYaw_), -std::sin(camPitch_), std::cos(camPitch_) * std::cos(camYaw_));
+        right = glm::normalize(glm::cross(fwd, glm::vec3(0, 1, 0)));
+        up = glm::cross(right, fwd);
+    }
     const glm::vec3 center = stagePos_ + target_;
     eye = center - fwd * camDist_;
     view_ = glm::lookAt(eye, center, glm::vec3(0, 1, 0));
@@ -356,7 +580,7 @@ void AnimEditor::update(GLFWwindow* win, float dt, const Skeleton& sk, glm::mat4
         float sx, sy;
         bool ok = !pilot_ && project(cineEye(), sx, sy);
         camScreen_ = glm::vec3(sx, sy, ok ? 1.0f : 0.0f);
-        if (ok && lmb && !lmbWas_ && inView && glm::length(glm::vec2(sx, sy) - glm::vec2((float)mx, (float)my)) < 16.0f) {
+        if (ok && lmb && !lmbWas_ && inView && !altK && glm::length(glm::vec2(sx, sy) - glm::vec2((float)mx, (float)my)) < 16.0f) {
             camGrab_ = true;
             playing_ = false;
             status_ = "Movendo a câmera de cena (solte para marcar a chave, se Auto-chave estiver ligado)";
@@ -372,7 +596,7 @@ void AnimEditor::update(GLFWwindow* win, float dt, const Skeleton& sk, glm::mat4
         }
     }
     // ---- rig: W mover, E girar; manipulador do que está selecionado
-    if (!io.WantTextInput) {
+    if (!io.WantTextInput && !rmb) {
         if (glfwGetKey(win, GLFW_KEY_W) == GLFW_PRESS) gizmoMode_ = 0;
         if (glfwGetKey(win, GLFW_KEY_E) == GLFW_PRESS) gizmoMode_ = 1;
     }
@@ -472,7 +696,7 @@ void AnimEditor::update(GLFWwindow* win, float dt, const Skeleton& sk, glm::mat4
         }
     }
     // clicar num controle IK (caixa na mão / no chão embaixo do pé) ou no anel do corpo (COG)
-    if (lmb && !lmbWas_ && inView && !camGrab_ && !gDrag_) {
+    if (lmb && !lmbWas_ && inView && !camGrab_ && !gDrag_ && !altK) {
         const glm::vec2 m((float)mx, (float)my);
         int pick = -1;
         float bestD = 11.0f;
@@ -501,7 +725,7 @@ void AnimEditor::update(GLFWwindow* win, float dt, const Skeleton& sk, glm::mat4
         }
     }
     // clicar num osso seleciona e começa a girar (Shift no quadril: move o corpo)
-    if (lmb && !lmbWas_ && inView && !camGrab_ && !gDrag_) {
+    if (lmb && !lmbWas_ && inView && !camGrab_ && !gDrag_ && !altK) {
         int best = -1;
         float bestD = 14.0f;
         for (int b = 0; b < BONE_COUNT; ++b) {
@@ -627,6 +851,16 @@ bool AnimEditor::drawUi(const Skeleton& sk, const std::vector<std::string>& gunN
         if (vm) ImGui::PopStyleColor();
         ImGui::SameLine();
         if (ImGui::Button(studio_ ? "Fundo: estúdio" : "Fundo: cenário")) studio_ = !studio_;
+        ImGui::SameLine();
+        inPlace_ = true; // vale para qualquer animação aberta: tem deslocamento salvo?
+        for (const auto& k : clip_.root) if (std::fabs(k.p.x) > 1e-4f || std::fabs(k.p.z) > 1e-4f) { inPlace_ = false; break; }
+        if (!inPlace_) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.30f, 1.0f));
+        if (ImGui::Button(inPlace_ ? "In place: ligado" : "In place: desligado (anda)")) setInPlace(!inPlace_);
+        if (!inPlace_) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Ligado: a animação acontece parada no lugar.\n"
+                              "Desligado: calcula pelos pés apoiados no chão quanto o corpo foi para a frente,\n"
+                              "para trás ou para os lados (como no vídeo) e o personagem anda de verdade.");
         ImGui::SameLine();
         for (int m = 0; m < 2; ++m) {
             const bool on = gizmoMode_ == m;
@@ -1246,6 +1480,8 @@ struct AnimEditor::VideoFrames {
     std::vector<std::vector<unsigned char>> frames;
     ~VideoFrames() { if (th.joinable()) th.join(); }
 };
+
+float AnimEditor::vidAspect() const { return vid_ && vid_->ready && vid_->h > 0 ? (float)vid_->w / vid_->h : 0.0f; }
 
 void AnimEditor::loadVideoPreview(const std::string& path) {
     auto v = std::make_shared<VideoFrames>();

@@ -94,6 +94,16 @@ struct RenderScene {
     // estúdio do editor de animação: fundo escuro, sem céu nem névoa, grade no chão com os eixos
     bool studio = false;
     glm::vec3 studioCenter{0.0f};
+    // editor: contorno de seleção seguindo a silhueta dos modelos (bones nulo = parado)
+    struct Outline {
+        const CharacterModel* mesh;
+        glm::mat4 model;
+        const glm::mat4* bones = nullptr;
+        int hide = 0;
+        glm::vec3 color{1.0f, 0.55f, 0.1f};
+    };
+    std::vector<Outline> outlines;
+    glm::vec3 outlineColor{1.0f, 0.55f, 0.1f};
 };
 
 class Renderer {
@@ -147,11 +157,21 @@ private:
     std::map<std::string, GLuint> stainTex_;
     Shader stain_;
     void updateRoof(const World& w);
+    void updateRoofTex(const RoofMap& roof);
+    size_t roofKey_ = 0;
+    GLuint shadowRawSampler_ = 0;
+    float cascadeDepth_[4] = {100, 100, 100, 100};
+    std::vector<unsigned char> roofUser_; // células cobertas por blocos/formas do editor
     GLuint roofTex_ = 0;   // mapa de teto (lado de dentro): R altura, G cobertura suavizada
     int roofVersion_ = -1;
     glm::vec4 roofRect_{0.0f};
     int w_ = 0, h_ = 0;   // janela
     int rw_ = 0, rh_ = 0; // resolução interna
+    Shader distStatic_, outlineMask_, outline_, easu_, rcas_;
+    GLuint fsrInFbo_ = 0, fsrInTex_ = 0, fsrUpFbo_ = 0, fsrUpTex_ = 0; // FSR: FXAA na resolução interna -> EASU -> RCAS
+    int fsrW_ = 0, fsrH_ = 0, fsrRW_ = 0, fsrRH_ = 0;
+    GLuint olFbo_ = 0, olTex_ = 0, olDepth_ = 0;
+    void drawOutlines(const RenderScene& s, GLuint targetFbo);
     Shader skinned_, skinnedDepth_, skinnedPre_, world_, worldDepth_, worldPre_;
     Shader sky_, skyAtmo_, prefilter_, irradiance_;
     Shader ssao_, ssaoBlur_, volumetric_, fogComp_, bloomDown_, bloomUp_, lum_, adapt_, post_, fxaa_;
@@ -195,6 +215,8 @@ private:
     static constexpr int kLightShadows = 4, kLightShadowRes = 512;
     Shader dist_;
     GLuint lsFbo_ = 0, lsDepth_ = 0, lsCube_[4] = {}, lsDummy_ = 0;
+    GLuint lsStatic_[4] = {}, lsReadFbo_ = 0; // sombra do cenário parado por luz (refeita só quando muda)
+    size_t lsStaticKey_[4] = {};
     std::vector<const void*> lsLights_; // quais luzes ganharam sombra neste quadro (na ordem dos cubos)
     void renderLightShadows(const RenderScene& s);
     int shadowRes_ = 0, shadowLayers_ = 0;

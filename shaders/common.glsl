@@ -7,6 +7,8 @@ uniform vec3 uCamFwd;
 uniform float uTime;
 
 uniform sampler2DArrayShadow uShadowMap;
+uniform sampler2DArray uShadowRaw; // a mesma sombra sem comparação (busca do bloqueador: penumbra que cresce com a distância)
+uniform float uCascadeDepth[4];      // profundidade (m) que cada cascata cobre
 uniform mat4 uCascadeVP[4];
 uniform vec4 uCascadeSplits;  // distância final de cada cascata
 uniform vec4 uCascadeTexel;   // tamanho de um texel da cascata no mundo (m)
@@ -36,7 +38,7 @@ uniform int uCloudShadows;
 uniform sampler2D uRoofMap; // R = altura do teto, G = quanto do entorno tem teto (suavizado)
 uniform int uRoofOn;
 uniform vec4 uRoofRect;     // x0, z0, 1/largura, 1/profundidade
-const float kIndoorSky = 0.08; // luz do céu que sobra dentro (entra por portas e janelas)
+uniform float uIndoorSky; // luz do céu que sobra dentro (configurações: escuridão de lugar fechado)
 
 // luzes postas no editor: 0 pontual, 1 spot, 2 ambiente, 3 sol (direcional), 4 área
 #define MAX_LIGHTS 16
@@ -132,9 +134,24 @@ float shadowFactor(vec3 P, vec3 N) {
     if (c.z > 1.0) return 1.0;
     float texel = 1.0 / float(textureSize(uShadowMap, 0).x);
     // penumbra com tamanho constante no mundo (~4 cm), girada por pixel
-    float radius = clamp(uShadowSoftness * 0.035 / texelW, 1.0, 7.0) * texel;
     float a = ign(gl_FragCoord.xy) * 6.2831853;
     mat2 R = mat2(cos(a), sin(a), -sin(a), cos(a));
+    // PCSS: acha a distância média de quem faz sombra; quanto mais longe, mais macia a borda
+    // (como a sombra de verdade: dura no pé do objeto, suave longe dele)
+    float uvPerM = texel / texelW;
+    float search = 0.6 * uvPerM;
+    float bsum = 0.0, bn = 0.0;
+    for (int k = 0; k < 8; ++k) {
+        float z = texture(uShadowRaw, vec3(c.xy + R * kPoisson[k * 2] * search, float(i))).r;
+        if (z < c.z - 0.0003) { bsum += z; bn += 1.0; }
+    }
+    // sem bloqueador achado (peças finas): penumbra de antes, não "fura" a sombra
+    float radius = clamp(uShadowSoftness * 0.035 / texelW, 1.0, 7.0) * texel;
+    if (bn > 0.5) { // longe de quem faz a sombra (> ~1,5 m): a borda abre devagar
+        float distM = (c.z - bsum / bn) * uCascadeDepth[i];
+        float penM = uShadowSoftness * 0.025 * max(0.0, distM - 1.5);
+        radius = clamp(radius + penM * uvPerM, radius, 7.0 * texel + radius);
+    }
     float sum = 0.0;
     for (int k = 0; k < 16; ++k)
         sum += texture(uShadowMap, vec4(c.xy + R * kPoisson[k] * radius, float(i), c.z - 0.00015));
@@ -175,6 +192,7 @@ vec2 envBRDFApprox(float rough, float NdV) {
 
 // 0 = fora, 1 = dentro (embaixo de teto, longe das aberturas)
 float indoorFactor(vec3 P) {
+    return 0.0; // escuro em lugar fechado removido (pesava)
     if (uRoofOn == 0) return 0.0;
     vec2 uv = (P.xz - uRoofRect.xy) * uRoofRect.zw;
     if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return 0.0;
@@ -256,7 +274,8 @@ vec3 shadePBR(vec3 albedo, float metal, float rough, float ao, vec3 N, vec3 P) {
 
     float sh = NdL > 0.0 ? shadowFactor(P, N) * cloudShadow(P) : 0.0;
     // dentro de lugar fechado: além do alcance das sombras o sol não entra
-    float indoor = indoorFactor(P);
+    // parede por dentro: olha um pouco para dentro do cômodo (ao longo da normal), não a célula da própria parede
+    float indoor = indoorFactor(P + N * 0.45);
     float camDist = dot(P - uCamPos, uCamFwd);
     sh *= 1.0 - indoor * smoothstep(uShadowDistance * 0.8, uShadowDistance, camDist);
     vec3 direct = (kd * albedo / PI + spec) * uSunColor * NdL * sh;
@@ -276,7 +295,7 @@ vec3 shadePBR(vec3 albedo, float metal, float rough, float ao, vec3 N, vec3 P) {
     vec3 Fa = F0 * ab.x + ab.y;
     float specOcc = clamp(pow(NdV + occl, exp2(-16.0 * rough - 1.0)) - 1.0 + occl, 0.0, 1.0);
     vec3 ambient = (1.0 - Fa) * (1.0 - metal) * albedo * irr * occl + pref * Fa * specOcc;
-    ambient *= mix(1.0, kIndoorSky, indoor); // céu não ilumina lugar fechado
+    ambient *= mix(1.0, uIndoorSky, indoor); // céu não ilumina lugar fechado
     return direct + ambient + editorLights(albedo, metal, rough, occl, N, V, P, F0);
 }
 

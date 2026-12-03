@@ -43,6 +43,12 @@ public:
     enum class Result { None, Rebuild, Play, Compile, Settings, EditGun, ChangeScene, Animate };
 
     bool active() const { return active_; }
+    // selecionados com malha (para o contorno na silhueta): índices de props e de formas
+    void selection(std::vector<int>& props, std::vector<int>& shapes) const;
+    bool debugLines() const { return debugLines_; } // contorno em tudo (também jogando)
+    bool startSelected() const { return kind_ == Start; }
+    bool spawnSelected(int i) const { return isSel(Spawn, i); }
+    bool gunSelected(int i) const { return isSel(Gun, i); }
     void begin(const glm::vec3& camPos, float yaw, float pitch, const std::string& root);
     void resume() { active_ = true; } // volta do jogo com a câmera de antes
     void end() { active_ = false; }
@@ -226,6 +232,8 @@ private:
     float foliageAcc_ = 0.0f;
 
     Kind kind_ = None;
+    bool debugLines_ = false;
+    bool opDrag_ = false; // operação da malha começada arrastando a seta: solta o botão para confirmar
     int idx_ = -1;
     int mode_ = 0; // 0 nada, 1 mover (G), 2 girar (R), 3 escala (S)
     int axis_ = -1; // -1 livre, 0 X, 1 Y (cima), 2 Z

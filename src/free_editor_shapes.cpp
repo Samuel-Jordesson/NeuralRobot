@@ -270,7 +270,9 @@ FreeEditor::Result FreeEditor::shapeEditUpdate(GLFWwindow* win, Context& c, bool
             opMx0_ = mx; // largura acumula no valor guardado
             bevelWidth_ = w;
         }
-        if (lmbPress && inView) {
+        const bool lmbDown = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+        if ((lmbPress && inView) || (opDrag_ && !lmbDown)) {
+            opDrag_ = false;
             editOp_ = 0;
             dirty_ = true;
             if (selMode_ == 0) selV_.erase(std::remove_if(selV_.begin(), selV_.end(), [&](int k) { return k >= (int)m.v.size(); }), selV_.end());
@@ -281,6 +283,7 @@ FreeEditor::Result FreeEditor::shapeEditUpdate(GLFWwindow* win, Context& c, bool
         } else if (rmbPress || pressed(GLFW_KEY_ESCAPE)) {
             m = opOrig_;
             editOp_ = 0;
+            opDrag_ = false;
             status_ = "Cancelado";
         }
         return res;
@@ -317,7 +320,18 @@ FreeEditor::Result FreeEditor::shapeEditUpdate(GLFWwindow* win, Context& c, bool
         }
         if (pressed(GLFW_KEY_ESCAPE)) { editMesh_ = false; status_ = "Modo objeto"; }
     }
-    if (lmbPress && inView && !rmb) shapeEditPick(win, c, (float)mx, (float)my, shift);
+    if (lmbPress && inView && !rmb) {
+        // clique na seta do gizmo: move o que está selecionado (vértice/aresta/face) nesse eixo, sem desmarcar
+        const bool anySel = !selV_.empty() || !selE_.empty() || !selF_.empty();
+        const int ax = anySel ? gizmoPick((float)mx, (float)my, c) : -1;
+        if (ax >= 0) {
+            startEditOp(c, 1);
+            if (editOp_ == 1) {
+                opAxis_ = ax < 3 ? ax : -1;
+                opDrag_ = true;
+            }
+        } else shapeEditPick(win, c, (float)mx, (float)my, shift);
+    }
     (void)M;
     return res;
 }

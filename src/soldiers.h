@@ -90,6 +90,7 @@ public:
     std::vector<glm::vec3> alivePositions() const;
     std::vector<CharacterBody*> aliveBodies();
     void addToScene(RenderScene& s, const CharacterModel& gunMesh) const;
+    size_t count() const { return soldiers.size(); }
 
     std::vector<std::unique_ptr<Soldier>> soldiers;
 

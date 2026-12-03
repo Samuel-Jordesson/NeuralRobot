@@ -137,6 +137,12 @@ private:
     const Skeleton* sk_ = nullptr;
     bool videoMode_ = false;
     bool studio_ = true;
+    // In place: o corpo fica no lugar. Desligado: calcula o deslocamento (frente/trás/lados) pelos pés
+    // apoiados no chão, e o personagem anda de verdade na animação.
+    bool inPlace_ = true;
+    void setInPlace(bool on);
+    float vidAspect() const;
+    bool root2D(const Skeleton& sk); // deslocamento pelo esqueleto verde do vídeo (anims/video/<nome>.txt.2d)
     std::string videoPath_;
     bool videoStanding_ = true;
     struct VideoJob;

@@ -19,7 +19,12 @@ float viewZ(float d) { return -uProj[3][2] / ((d * 2.0 - 1.0) + uProj[2][2]); }
 
 void main() {
     vec3 scene = texture(uScene, vUV).rgb;
-    if (uStudio == 1) { FragColor = vec4(scene, 1.0); return; } // estúdio: sem névoa
+    if (uStudio == 1) { // estúdio: chão some num cinza liso ao longe, sem horizonte
+        float d = -viewZ(texture(uDepth, vUV).r);
+        float t = smoothstep(4.0, 22.0, d);
+        FragColor = vec4(mix(scene, vec3(0.012, 0.012, 0.013), t), 1.0);
+        return;
+    }
     float z = texture(uDepth, vUV).r;
     vec4 fog;
     if (uUseVol == 1) {
@@ -51,7 +56,8 @@ void main() {
         float T = exp(-od);
         vec3 amb = texture(uIrradiance, vec3(0.0, 1.0, 0.0)).rgb * 0.7;
         // sem sombras na névoa: o sol entra mais fraco para não clarear lugares à sombra
-        fog = vec4((uSunColor * fogPhase(dot(rd, uSunDir)) * 0.6 + amb) * (1.0 - T), T);
+        float inside = mix(1.0, uIndoorSky, indoorFactor(uCamPos)); // câmera em lugar fechado: névoa escura
+        fog = vec4((uSunColor * fogPhase(dot(rd, uSunDir)) * 0.6 + amb) * inside * (1.0 - T), T);
     }
     FragColor = vec4(scene * fog.a + fog.rgb, 1.0);
 }

@@ -9,9 +9,12 @@ struct GraphicsSettings {
     // tela
     float renderScale = 1.0f; // resolução interna (0.5 a 1.0 da janela)
     bool vsync = true;
+    bool vulkan = false;      // roda o OpenGL do jogo em cima do Vulkan (Zink do Mesa); vale ao reiniciar
     float fov = 60.0f;
     int msaa = 4;             // 1, 2, 4 ou 8 amostras
     bool fxaa = true;
+    int fsr = 0;              // AMD FSR 1: 0 desligado, 1 qualidade, 2 equilibrado, 3 desempenho, 4 ultra desempenho
+    float fsrSharpness = 0.3f; // 0 = mais nítido, 2 = mais macio
     bool showFps = true;
     bool immortal = true;
     int scene = 0;            // só na versão de desenvolvimento: cenário (0 = teste/arena, 1 = oficial)     // só na versão de desenvolvimento: o jogador não morre
@@ -24,6 +27,7 @@ struct GraphicsSettings {
 
     // iluminação
     bool ssao = true;
+    float indoorDark = 0.97f; // lugar fechado (embaixo de teto): 1 = breu total sem luz do céu
     float ssaoRadius = 0.6f;
     float ssaoIntensity = 1.0f;
     bool volumetric = true;   // luz volumétrica (raios de sol na névoa)
@@ -60,6 +64,7 @@ struct GraphicsSettings {
     // Aplica um preset de qualidade (não mexe nas opções artísticas).
     void applyPreset(int p);
     void resetDefaults();
+    static float fsrScale(int mode) { const float k[] = {1.0f, 0.77f, 0.67f, 0.59f, 0.5f}; return k[mode < 0 || mode > 4 ? 0 : mode]; }
 
     // Muda uma opção pelo nome (mesmo nome do arquivo). Usado pelo modo de captura.
     bool setValue(const std::string& key, const std::string& value);

@@ -302,6 +302,15 @@ void FreeEditor::pick(const Ray& r, Context& c, bool add) {
     status_ = kind_ == None ? "Nada selecionado" : "Selecionado: " + selName(c) + "  (G mover, R girar, S escala; Shift + clique junta mais)";
 }
 
+void FreeEditor::selection(std::vector<int>& props, std::vector<int>& shapes) const {
+    auto add = [&](Kind k, int i) {
+        if (k == Prop) props.push_back(i);
+        else if (k == Shape) shapes.push_back(i);
+    };
+    add(kind_, idx_);
+    for (const SelItem& e : extra_) add(e.k, e.i);
+}
+
 bool FreeEditor::isSel(Kind k, int i) const {
     if (kind_ == k && idx_ == i) return true;
     for (const SelItem& e : extra_)
@@ -1433,6 +1442,14 @@ bool toolButton(const char* id, const char* label, float h, ImU32 tint, int icon
         dl->AddQuadFilled(ImVec2(c.x - s * 0.45f, c.y - s * 0.05f), ImVec2(c.x - s * 0.12f, c.y - s * 0.05f),
                           ImVec2(c.x - s * 0.2f, c.y + s * 0.5f), ImVec2(c.x - s * 0.5f, c.y + s * 0.5f), tint);
         break;
+    case 9: // depurar (besouro)
+        dl->AddCircleFilled(ImVec2(c.x, c.y + s * 0.08f), s * 0.3f, tint);
+        dl->AddCircleFilled(ImVec2(c.x, c.y - s * 0.3f), s * 0.15f, tint);
+        for (int i = -1; i <= 1; ++i) {
+            dl->AddLine(ImVec2(c.x - s * 0.25f, c.y + i * s * 0.22f + s * 0.08f), ImVec2(c.x - s * 0.5f, c.y + i * s * 0.3f + s * 0.08f), tint, 2.0f);
+            dl->AddLine(ImVec2(c.x + s * 0.25f, c.y + i * s * 0.22f + s * 0.08f), ImVec2(c.x + s * 0.5f, c.y + i * s * 0.3f + s * 0.08f), tint, 2.0f);
+        }
+        break;
     case 4: // configurações (controles deslizantes)
         for (int i = 0; i < 3; ++i) {
             float y = c.y - s * 0.35f + i * s * 0.35f, k = (i == 1 ? 0.2f : -0.2f) * s;
@@ -1531,6 +1548,15 @@ void FreeEditor::drawToolbar(Context& c, Result& res, float W, float h) {
     }
     ImGui::SameLine();
     if (toolButton("animar", "Criar animação", bh, IM_COL32(120, 200, 255, 255), 7)) res = Result::Animate;
+    ImGui::SameLine();
+    if (debugLines_) { // botão aceso
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddRectFilled(p, ImVec2(p.x + bh * 1.4f, p.y + bh), IM_COL32(80, 200, 255, 60), 4.0f);
+    }
+    if (toolButton("depurar", "Depurar", bh, IM_COL32(110, 210, 255, 255), 9)) {
+        debugLines_ = !debugLines_;
+        status_ = debugLines_ ? "Depurar: contorno em tudo, também jogando" : "Depurar desligado: contorno só no que estiver selecionado";
+    }
     ImGui::SameLine(0, 30);
     if (toolButton("jogar", playing_ ? "Parar (Esc)" : "Jogar", bh, playing_ ? IM_COL32(230, 80, 70, 255) : IM_COL32(90, 220, 90, 255), playing_ ? 5 : 3))
         res = Result::Play;
@@ -2179,7 +2205,8 @@ FreeEditor::Result FreeEditor::drawUi(Context& c, const glm::mat4& vp, int, int)
         }
     };
     auto marker = [&](const glm::vec3& p, float yaw, ImU32 col, const char* text, bool sel, float h = 1.8f, float r = 0.3f) {
-        boxLines(glm::mat4(1.0f), p - glm::vec3(r, 0.0f, r), p + glm::vec3(r, h, r), sel ? kSel : col, sel ? 2.5f : 1.5f);
+        (void)r; // a silhueta (contorno no renderer) faz o papel da caixa
+        if (sel) col = kSel;
         ImVec2 a, b, t;
         glm::vec3 f(std::sin(yaw), 0.0f, std::cos(yaw));
         if (project(p + glm::vec3(0, 0.05f, 0), a) && project(p + f * 0.8f + glm::vec3(0, 0.05f, 0), b)) dl->AddLine(a, b, col, 3.0f);
@@ -2190,7 +2217,13 @@ FreeEditor::Result FreeEditor::drawUi(Context& c, const glm::mat4& vp, int, int)
         std::snprintf(buf, sizeof(buf), "Inimigo %zu", i + 1);
         marker(c.layout.spawns[i], c.layout.spawnYaw[i], kEnemy, buf, kind_ == Spawn && idx_ == (int)i);
     }
-    marker(c.layout.start, c.layout.startYaw, kStart, "Início", kind_ == Start);
+    { // início: o contorno é a silhueta do personagem (renderer); aqui só a seta e o nome
+        ImVec2 a, b, t;
+        const glm::vec3 p = c.layout.start, f(std::sin(c.layout.startYaw), 0.0f, std::cos(c.layout.startYaw));
+        const ImU32 col = kind_ == Start ? kSel : kStart;
+        if (project(p + glm::vec3(0, 0.05f, 0), a) && project(p + f * 0.8f + glm::vec3(0, 0.05f, 0), b)) dl->AddLine(a, b, col, 3.0f);
+        if (project(p + glm::vec3(0, 2.0f, 0), t)) dl->AddText(t, col, "Início");
+    }
     const ImU32 kGunCol = IM_COL32(240, 200, 80, 220);
     for (size_t i = 0; i < c.gunPos.size(); ++i) {
         bool sel = kind_ == Gun && idx_ == (int)i;
@@ -2216,13 +2249,9 @@ FreeEditor::Result FreeEditor::drawUi(Context& c, const glm::mat4& vp, int, int)
         bool sel = kind_ == ExtraDoor && idx_ == (int)i;
         boxLines(doorFrame(d), glm::vec3(0, 0, -0.08f), glm::vec3(d.width, d.height, 0.08f), sel ? kSel : kDoorCol, sel ? 2.5f : 1.5f);
     }
-    if (kind_ == Prop && idx_ < (int)c.propMeshes.size() && idx_ < (int)c.props.size() && c.propMeshes[idx_])
-        boxLines(c.props[idx_].model, c.propMeshes[idx_]->boundsMin, c.propMeshes[idx_]->boundsMax, kSel, 2.5f);
     if (kind_ == Box) boxLines(glm::mat4(1.0f), c.world.boxes[idx_].min, c.world.boxes[idx_].max, kSel, 2.5f);
     for (const SelItem& e : extra_) { // os outros selecionados (Shift + clique)
-        if (e.k == Prop && e.i < (int)c.propMeshes.size() && e.i < (int)c.props.size() && c.propMeshes[e.i])
-            boxLines(c.props[e.i].model, c.propMeshes[e.i]->boundsMin, c.propMeshes[e.i]->boundsMax, kSel, 1.8f);
-        else if (e.k == Box && e.i < (int)c.world.boxes.size())
+        if (e.k == Box && e.i < (int)c.world.boxes.size())
             boxLines(glm::mat4(1.0f), c.world.boxes[e.i].min, c.world.boxes[e.i].max, kSel, 1.8f);
         else if (e.k == Light && e.i < (int)c.layout.lights.size()) {
             const glm::vec3 p = c.layout.lights[e.i].pos;

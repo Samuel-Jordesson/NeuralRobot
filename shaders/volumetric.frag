@@ -34,7 +34,7 @@ void main() {
         vec3 x = uCamPos + rd * t;
         float s = fogDensityAt(x.y) * dt;
         float vis = shadowFast(x) * cloudShadow(x);
-        L += T * (sunScatter * vis + amb) * (1.0 - exp(-s));
+        L += T * (sunScatter * vis + amb * mix(1.0, uIndoorSky, indoorFactor(x))) * (1.0 - exp(-s));
         T *= exp(-s);
         t += dt;
     }

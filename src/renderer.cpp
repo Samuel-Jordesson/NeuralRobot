@@ -155,7 +155,7 @@ GpuProfiler g_prof;
 // unidades de textura fixas usadas pela iluminação
 enum TexUnit { kUnitIrradiance = 4, kUnitEnv = 5, kUnitAO = 6, kUnitShadow = 7, kUnitSkyCube = 8, kUnitNoise = 9,
                kUnitPaintW = 10, kUnitPaintA = 11, kUnitPaintN = 12, kUnitRoof = 13, kUnitPaintM = 14,
-               kUnitLightShadow = 15 /* 15..18 */ };
+               kUnitLightShadow = 15 /* 15..18 */, kUnitShadowRaw = 19 };
 
 // Textura de ruído que repete sem emenda (256x256), lida pelos shaders no lugar de ruído procedural:
 // R = fbm grande (4 células), G = ruído médio (32), B = ruído fino (128), A = fbm (8 células).
@@ -220,7 +220,7 @@ GLuint makeNoiseTexture() {
 bool Renderer::init(const std::string& dir, int width, int height) {
     shaderDir_ = dir;
     auto ld = [&](Shader& s, const char* vs, const char* fs) { return s.load(dir + "/" + vs, dir + "/" + fs); };
-    bool ok = ld(impostor_, "skinned.vert", "impostor.frag") && ld(octoBake_, "skinned.vert", "octo_bake.frag") && ld(octoSh_, "octo.vert", "octo.frag") && ld(dist_, "skinned.vert", "dist.frag") && ld(shadowMin_, "fullscreen.vert", "shadow_min.frag") && ld(skinned_, "skinned.vert", "character.frag") && ld(skinnedDepth_, "skinned.vert", "depth.frag") &&
+    bool ok = ld(impostor_, "skinned.vert", "impostor.frag") && ld(octoBake_, "skinned.vert", "octo_bake.frag") && ld(octoSh_, "octo.vert", "octo.frag") && ld(dist_, "skinned.vert", "dist.frag") && ld(distStatic_, "static.vert", "dist.frag") && ld(shadowMin_, "fullscreen.vert", "shadow_min.frag") && ld(skinned_, "skinned.vert", "character.frag") && ld(skinnedDepth_, "skinned.vert", "depth.frag") && ld(outlineMask_, "skinned.vert", "outline_mask.frag") && ld(outline_, "fullscreen.vert", "outline.frag") && ld(easu_, "fullscreen.vert", "fsr_easu.frag") && ld(rcas_, "fullscreen.vert", "fsr_rcas.frag") &&
               ld(skinnedPre_, "skinned.vert", "prepass.frag") && ld(world_, "static.vert", "world.frag") &&
               ld(worldDepth_, "static.vert", "depth.frag") && ld(worldPre_, "static.vert", "prepass.frag") &&
               ld(sky_, "fullscreen.vert", "sky.frag") && ld(skyAtmo_, "fullscreen.vert", "sky_atmo.frag") &&
@@ -240,6 +240,7 @@ bool Renderer::init(const std::string& dir, int width, int height) {
         sh->set("uEnvMap", (int)kUnitEnv);
         sh->set("uAOTex", (int)kUnitAO);
         sh->set("uShadowMap", (int)kUnitShadow);
+        sh->set("uShadowRaw", (int)kUnitShadowRaw);
         sh->set("uSkyCube", (int)kUnitSkyCube);
         sh->set("uNoise", (int)kUnitNoise);
         sh->set("uPaintWeights", (int)kUnitPaintW);
@@ -267,7 +268,9 @@ bool Renderer::init(const std::string& dir, int width, int height) {
         return t;
     };
     for (int k = 0; k < kLightShadows; ++k) lsCube_[k] = makeShadowCube(kLightShadowRes, 1e9f);
+    for (int k = 0; k < kLightShadows; ++k) lsStatic_[k] = makeShadowCube(kLightShadowRes, 1e9f);
     lsDummy_ = makeShadowCube(1, 1e9f);
+    glGenFramebuffers(1, &lsReadFbo_);
     glGenFramebuffers(1, &lsFbo_);
     glGenRenderbuffers(1, &lsDepth_);
     glBindRenderbuffer(GL_RENDERBUFFER, lsDepth_);
@@ -579,6 +582,7 @@ void Renderer::computeCascades(const RenderScene& s) {
         cascadeVP_[i] = lp * lv;
         cascadeSplit_[i] = split;
         cascadeTexel_[i] = texel;
+        cascadeDepth_[i] = 2.0f * radius + 80.0f;
         prev = split;
     }
 }
@@ -599,6 +603,7 @@ void Renderer::setLightingUniforms(Shader& sh, const RenderScene& s) {
     sh.set("uCascadeSplits", splits);
     sh.set("uCascadeTexel", texel);
     sh.set("uCascadeCount", shadowLayers_);
+    glUniform1fv(glGetUniformLocation(sh.id(), "uCascadeDepth"), 4, cascadeDepth_);
     sh.set("uShadowSoftness", gs_.shadowSoftness);
     sh.set("uShadowDistance", gs_.shadowDistance);
     sh.set("uEnvMaxLod", (float)(kEnvMips - 1));
@@ -612,6 +617,7 @@ void Renderer::setLightingUniforms(Shader& sh, const RenderScene& s) {
         if (n) glUniform4fv(glGetUniformLocation(sh.id(), "uRipples"), n, &s.ripples[s.ripples.size() - n].x);
     }
     sh.set("uRoofRect", roofRect_);
+    sh.set("uIndoorSky", 1.0f - std::clamp(gs_.indoorDark, 0.0f, 1.0f));
     {
         const int kMax = 16;
         // mais de 16: ficam as mais perto da câmera
@@ -663,16 +669,57 @@ void Renderer::setLightingUniforms(Shader& sh, const RenderScene& s) {
 // Mapa de teto do cenário em textura: R = altura do teto, G = parte do entorno (~1,5 m) com teto.
 // O borrado faz a luz do céu entrar um pouco pelas portas e janelas.
 void Renderer::updateRoof(const World& w) {
-    if (w.roof.version == roofVersion_) return;
-    roofVersion_ = w.roof.version;
-    if (w.roof.nx == 0) {
-        roofVersion_ = 0;
-        return;
+    // teto = malha do cenário (mapa pronto) + blocos e formas postos no editor (o fundo da caixa, se está
+    // acima de 1 m do chão). Refaz só quando algo muda.
+    size_t key = (size_t)w.roof.version * 1000003u;
+    auto mixf = [&](float v) { key = key * 31u + std::hash<float>()(v); };
+    std::vector<const Box*> lids;
+    for (const Box& b : w.boxes)
+        if (b.min.y > w.groundY + 1.0f && b.max.x - b.min.x > 0.05f && b.max.z - b.min.z > 0.05f) {
+            lids.push_back(&b);
+            mixf(b.min.x); mixf(b.min.y); mixf(b.min.z); mixf(b.max.x); mixf(b.max.z);
+        }
+    if (key == roofKey_ && roofTex_) return;
+    roofKey_ = key;
+    RoofMap rm = w.roof;
+    if (rm.nx == 0) { // sem mapa do cenário: grade só em volta dos blocos
+        if (lids.empty()) { roofVersion_ = 0; return; }
+        glm::vec2 lo(1e9f), hi(-1e9f);
+        for (const Box* b : lids) { lo = glm::min(lo, glm::vec2(b->min.x, b->min.z)); hi = glm::max(hi, glm::vec2(b->max.x, b->max.z)); }
+        lo -= 3.0f; hi += 3.0f;
+        rm.cell = std::max(0.2f, std::max(hi.x - lo.x, hi.y - lo.y) / 1024.0f);
+        rm.origin = lo;
+        rm.nx = std::max(1, (int)std::ceil((hi.x - lo.x) / rm.cell));
+        rm.nz = std::max(1, (int)std::ceil((hi.y - lo.y) / rm.cell));
+        rm.height.assign((size_t)rm.nx * rm.nz, RoofMap::kNoRoof);
     }
+    roofUser_.assign((size_t)rm.nx * rm.nz, 0);
+    for (const Box* b : lids) {
+        // o teto avança 35 cm para os lados: cobre o encontro com as paredes (cantos não vazam luz)
+        const float g = 0.2f;
+        const int x0 = std::max(0, (int)std::floor((b->min.x - g - rm.origin.x) / rm.cell)), x1 = std::min(rm.nx - 1, (int)std::floor((b->max.x + g - rm.origin.x) / rm.cell));
+        const int z0 = std::max(0, (int)std::floor((b->min.z - g - rm.origin.y) / rm.cell)), z1 = std::min(rm.nz - 1, (int)std::floor((b->max.z + g - rm.origin.y) / rm.cell));
+        for (int z = z0; z <= z1; ++z)
+            for (int x = x0; x <= x1; ++x) {
+                const size_t k = (size_t)z * rm.nx + x;
+                float& h = rm.height[k];
+                // o teto mais alto vale (bloco baixo em cima da porta não "abaixa" o teto do cômodo)
+                h = h >= RoofMap::kNoRoof ? b->min.y : std::max(h, b->min.y);
+                roofUser_[k] = 1;
+            }
+    }
+    roofVersion_ = 1;
+    updateRoofTex(rm);
+}
+
+void Renderer::updateRoofTex(const RoofMap& roof) {
+    struct { const RoofMap& roof; } w{roof};
     const int nx = w.roof.nx, nz = w.roof.nz;
     std::vector<float> cover(w.roof.height.size()), tmp(cover.size());
-    for (size_t k = 0; k < cover.size(); ++k) cover[k] = w.roof.height[k] < RoofMap::kNoRoof ? 1.0f : 0.0f;
-    const int r = std::max(1, (int)std::round(0.7f / w.roof.cell));
+    const bool hasUser = roofUser_.size() == cover.size();
+    // borda suavizada só no teto do cenário; o de blocos/formas é exato (não escurece o lado de fora)
+    for (size_t k = 0; k < cover.size(); ++k) cover[k] = w.roof.height[k] < RoofMap::kNoRoof && !(hasUser && roofUser_[k]) ? 1.0f : 0.0f;
+    const int r = std::max(1, (int)std::round(0.3f / w.roof.cell)); // borda curta: parede de dentro fica escura
     for (int pass = 0; pass < 2; ++pass) { // caixa separável duas vezes (quase gaussiano)
         for (int z = 0; z < nz; ++z) {
             float acc = 0.0f;
@@ -694,7 +741,7 @@ void Renderer::updateRoof(const World& w) {
     std::vector<float> px(cover.size() * 2);
     for (size_t k = 0; k < cover.size(); ++k) {
         px[k * 2] = w.roof.height[k];
-        px[k * 2 + 1] = w.roof.height[k] < RoofMap::kNoRoof ? cover[k] : 0.0f; // sem teto em cima: fora
+        px[k * 2 + 1] = hasUser && roofUser_[k] ? 1.0f : w.roof.height[k] < RoofMap::kNoRoof ? std::min(1.0f, cover[k] * 1.6f) : 0.0f; // sem teto em cima: fora
     }
     if (!roofTex_) glGenTextures(1, &roofTex_);
     glActiveTexture(GL_TEXTURE0 + kUnitRoof);
@@ -1492,6 +1539,7 @@ void Renderer::render(const RenderScene& s, float dt, GLuint targetFbo) {
         fullscreen();
     }
     glDepthFunc(GL_LESS);
+    g_prof.mark("sol");
     renderLightShadows(s); // sombra das luzes do editor (personagens)
     g_prof.mark("sombras");
 
@@ -1557,6 +1605,17 @@ void Renderer::render(const RenderScene& s, float dt, GLuint targetFbo) {
     glBindTexture(GL_TEXTURE_2D, aoBlurTex_);
     glActiveTexture(GL_TEXTURE0 + kUnitShadow);
     glBindTexture(GL_TEXTURE_2D_ARRAY, shadowTex_);
+    glActiveTexture(GL_TEXTURE0 + kUnitShadowRaw); // mesma textura, lida sem comparação
+    glBindTexture(GL_TEXTURE_2D_ARRAY, shadowTex_);
+    if (!shadowRawSampler_) {
+        glGenSamplers(1, &shadowRawSampler_);
+        glSamplerParameteri(shadowRawSampler_, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+        glSamplerParameteri(shadowRawSampler_, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glSamplerParameteri(shadowRawSampler_, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glSamplerParameteri(shadowRawSampler_, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glSamplerParameteri(shadowRawSampler_, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    glBindSampler(kUnitShadowRaw, shadowRawSampler_);
     for (int k = 0; k < kLightShadows; ++k) {
         glActiveTexture(GL_TEXTURE0 + kUnitLightShadow + k);
         glBindTexture(GL_TEXTURE_CUBE_MAP, k < (int)lsLights_.size() ? lsCube_[k] : lsDummy_);
@@ -1567,7 +1626,7 @@ void Renderer::render(const RenderScene& s, float dt, GLuint targetFbo) {
     // --- 4) cena em HDR com MSAA
     glBindFramebuffer(GL_FRAMEBUFFER, msFbo_);
     glViewport(0, 0, rw_, rh_);
-    if (s.studio) glClearColor(0.022f, 0.023f, 0.026f, 1.0f); // cinza escuro (como o Blender)
+    if (s.studio) glClearColor(0.012f, 0.012f, 0.013f, 1.0f); // cinza escuro (como o Blender)
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glClearColor(0, 0, 0, 0);
     glEnable(GL_DEPTH_TEST);
@@ -1734,14 +1793,42 @@ void Renderer::render(const RenderScene& s, float dt, GLuint targetFbo) {
 
     g_prof.mark("post");
     // --- 9) FXAA + escala para a janela, depois o HUD
-    glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
-    glViewport(0, 0, w_, h_);
+    const bool fsr = gs_.fsr > 0 && (rw_ < w_ || rh_ < h_);
+    if (fsr && (fsrW_ != w_ || fsrH_ != h_ || fsrRW_ != rw_ || fsrRH_ != rh_)) {
+        if (fsrInFbo_) {
+            GLuint f[] = {fsrInFbo_, fsrUpFbo_}, t[] = {fsrInTex_, fsrUpTex_};
+            glDeleteFramebuffers(2, f);
+            glDeleteTextures(2, t);
+        }
+        fsrInTex_ = makeTex(GL_RGBA8, rw_, rh_, GL_RGBA, GL_UNSIGNED_BYTE, GL_LINEAR);
+        fsrInFbo_ = makeFbo(fsrInTex_);
+        fsrUpTex_ = makeTex(GL_RGBA8, w_, h_, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST);
+        fsrUpFbo_ = makeFbo(fsrUpTex_);
+        fsrW_ = w_; fsrH_ = h_; fsrRW_ = rw_; fsrRH_ = rh_;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, fsr ? fsrInFbo_ : targetFbo);
+    glViewport(0, 0, fsr ? rw_ : w_, fsr ? rh_ : h_);
     fxaa_.use();
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, ldrTex_);
     fxaa_.set("uSrc", 0);
     fxaa_.set("uFxaa", gs_.fxaa ? 1 : 0);
     fullscreen();
+    if (fsr) { // AMD FSR 1: EASU aumenta para a tela, RCAS devolve a nitidez
+        glBindFramebuffer(GL_FRAMEBUFFER, fsrUpFbo_);
+        glViewport(0, 0, w_, h_);
+        easu_.use();
+        glBindTexture(GL_TEXTURE_2D, fsrInTex_);
+        easu_.set("uSrc", 0);
+        fullscreen();
+        glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
+        rcas_.use();
+        glBindTexture(GL_TEXTURE_2D, fsrUpTex_);
+        rcas_.set("uSrc", 0);
+        rcas_.set("uSharp", gs_.fsrSharpness);
+        fullscreen();
+    }
+    if (!s.outlines.empty()) drawOutlines(s, targetFbo);
     drawHud(s);
     glEnable(GL_DEPTH_TEST);
     g_prof.mark("pos+fxaa");
@@ -1768,16 +1855,63 @@ void Renderer::renderLightShadows(const RenderScene& s) {
     glDepthFunc(GL_LESS);
     glDisable(GL_CULL_FACE);
     glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    dist_.use();
     for (size_t k = 0; k < cand.size(); ++k) {
         const RenderScene::Light& l = *cand[k];
         lsLights_.push_back(&l);
-        dist_.set("uLightPos", l.pos);
         const glm::mat4 proj = glm::perspective(glm::radians(90.0f), 1.0f, 0.05f, std::max(1.0f, l.range));
+        // 1) cenário parado (objetos e blocos): só refaz quando a luz ou o cenário mudam
+        size_t key = s.props.size() * 7919u + (s.world ? s.world->boxes.size() : 0) * 104729u;
+        auto mixf = [&](float v) { key = key * 31u + std::hash<float>()(v); };
+        mixf(l.pos.x); mixf(l.pos.y); mixf(l.pos.z); mixf(l.range);
+        for (const RenderScene::Prop& p : s.props) { // posição e tamanho arredondados (ventilador girando não refaz)
+            mixf(std::round(p.model[3][0] * 20.f)); mixf(std::round(p.model[3][1] * 20.f)); mixf(std::round(p.model[3][2] * 20.f));
+            mixf(std::round(glm::length(glm::vec3(p.model[0])) * 20.f));
+        }
+        if (s.world) for (const Box& b : s.world->boxes) { mixf(b.min.x); mixf(b.min.y); mixf(b.max.z); mixf(b.hidden ? 1.f : 0.f); }
+        if (key != lsStaticKey_[k]) {
+            lsStaticKey_[k] = key;
+            for (int f = 0; f < 6; ++f) {
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, lsStatic_[k], 0);
+                glClearColor(1e9f, 1e9f, 1e9f, 1e9f);
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                const glm::mat4 vp = proj * glm::lookAt(l.pos, l.pos + kDir[f], kUp[f]);
+                cullVP_ = vp;
+                dist_.use();
+                dist_.set("uLightPos", l.pos);
+                dist_.set("uViewProj", vp);
+                dist_.set("uHideMask", 0);
+                for (const RenderScene::Prop& p : s.props) {
+                    if (!p.mesh || p.mesh->grass) continue;
+                    const glm::vec3 lo = glm::vec3(p.model * glm::vec4(p.mesh->boundsMin, 1.0f)), hi = glm::vec3(p.model * glm::vec4(p.mesh->boundsMax, 1.0f));
+                    if (glm::length((lo + hi) * 0.5f - l.pos) > l.range + glm::length(hi - lo) * 0.5f) continue;
+                    drawSkinned(dist_, *p.mesh, p.model, identityBones_, false);
+                }
+                if (s.world) {
+                    distStatic_.use();
+                    distStatic_.set("uViewProj", vp);
+                    distStatic_.set("uLightPos", l.pos);
+                    for (const Box& b : s.world->boxes) {
+                        if (b.hidden) continue;
+                        if (glm::length(glm::clamp(l.pos, b.min, b.max) - l.pos) > l.range) continue;
+                        distStatic_.set("uModel", glm::translate(glm::mat4(1.0f), (b.min + b.max) * 0.5f) * glm::scale(glm::mat4(1.0f), b.max - b.min));
+                        cube_.draw();
+                    }
+                }
+            }
+        }
+        // 2) a cada quadro: copia o cenário e soma só o que se mexe (menor distância vence)
+        dist_.use();
+        dist_.set("uLightPos", l.pos);
         for (int f = 0; f < 6; ++f) {
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, lsCube_[k], 0);
-            glClearColor(1e9f, 1e9f, 1e9f, 1e9f);
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, lsReadFbo_);
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, lsStatic_[k], 0);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            glBlitFramebuffer(0, 0, kLightShadowRes, kLightShadowRes, 0, 0, kLightShadowRes, kLightShadowRes, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            glBindFramebuffer(GL_FRAMEBUFFER, lsFbo_);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            glEnable(GL_BLEND);
+            glBlendEquation(GL_MIN);
             const glm::mat4 vp = proj * glm::lookAt(l.pos, l.pos + kDir[f], kUp[f]);
             dist_.set("uViewProj", vp);
             cullVP_ = vp;
@@ -1795,6 +1929,8 @@ void Renderer::renderLightShadows(const RenderScene& s) {
                 dist_.setMat4Array("uBones", identityBones_, BONE_COUNT);
                 cl->draw();
             }
+            glBlendEquation(GL_FUNC_ADD);
+            glDisable(GL_BLEND);
         }
     }
     glClearColor(0, 0, 0, 0);
@@ -1987,4 +2123,48 @@ void Renderer::bakeOcto(const CharacterModel& m, Octo& o) {
         stbi_write_png((std::string(dump) + "_cor.png").c_str(), W, W, 4, ca.data(), W * 4);
         stbi_write_png((std::string(dump) + "_normal.png").c_str(), W, W, 4, cn.data(), W * 4);
     }
+}
+
+// Contorno de seleção do editor: desenha os modelos escolhidos numa máscara e pinta só a borda dela
+void Renderer::drawOutlines(const RenderScene& s, GLuint targetFbo) {
+    static int ow = 0, oh = 0;
+    if (!olFbo_ || ow != w_ || oh != h_) {
+        if (olFbo_) { glDeleteFramebuffers(1, &olFbo_); glDeleteTextures(1, &olTex_); glDeleteTextures(1, &olDepth_); }
+        olTex_ = makeTex(GL_RGBA8, w_, h_, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST);
+        olDepth_ = makeTex(GL_DEPTH_COMPONENT24, w_, h_, GL_DEPTH_COMPONENT, GL_FLOAT, GL_NEAREST);
+        olFbo_ = makeFbo(olTex_, olDepth_);
+        ow = w_; oh = h_;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, olFbo_);
+    glViewport(0, 0, w_, h_);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    outlineMask_.use();
+    const glm::mat4 vp = s.proj * s.view;
+    outlineMask_.set("uViewProj", vp);
+    outlineMask_.set("uAlphaCut", 0);
+    outlineMask_.set("uBendCount", 0);
+    const glm::mat4 savedCull = cullVP_;
+    cullVP_ = vp;
+    for (const RenderScene::Outline& o : s.outlines) {
+        if (!o.mesh) continue;
+        outlineMask_.set("uHideMask", o.hide);
+        outlineMask_.set("uColor", o.color);
+        drawSkinned(outlineMask_, *o.mesh, o.model, o.bones ? o.bones : identityBones_, false);
+    }
+    cullVP_ = savedCull;
+    glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
+    glViewport(0, 0, w_, h_);
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    outline_.use();
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, olTex_);
+    outline_.set("uMask", 0);
+    fullscreen();
+    glDisable(GL_BLEND);
 }

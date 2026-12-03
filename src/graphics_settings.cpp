@@ -47,9 +47,12 @@ void forEachField(GraphicsSettings& s, F&& f) {
     f("preset", &s.preset);
     f("renderScale", &s.renderScale);
     f("vsync", &s.vsync);
+    f("vulkan", &s.vulkan);
     f("fov", &s.fov);
     f("msaa", &s.msaa);
     f("fxaa", &s.fxaa);
+    f("fsr", &s.fsr);
+    f("fsrSharpness", &s.fsrSharpness);
     f("showFps", &s.showFps);
     f("immortal", &s.immortal);
     f("scene", &s.scene);
@@ -58,6 +61,7 @@ void forEachField(GraphicsSettings& s, F&& f) {
     f("shadowDistance", &s.shadowDistance);
     f("shadowSoftness", &s.shadowSoftness);
     f("ssao", &s.ssao);
+    f("indoorDark", &s.indoorDark);
     f("ssaoRadius", &s.ssaoRadius);
     f("ssaoIntensity", &s.ssaoIntensity);
     f("volumetric", &s.volumetric);
@@ -119,6 +123,8 @@ bool GraphicsSettings::load(const std::string& path) {
     }
     // valores fora da faixa (arquivo editado à mão)
     renderScale = std::clamp(renderScale, 0.5f, 1.0f);
+    fsr = std::clamp(fsr, 0, 4);
+    if (fsr > 0) renderScale = fsrScale(fsr);
     msaa = msaa >= 8 ? 8 : msaa >= 4 ? 4 : msaa >= 2 ? 2 : 1;
     shadowRes = shadowRes >= 4096 ? 4096 : shadowRes >= 2048 ? 2048 : 1024;
     shadowCascades = std::clamp(shadowCascades, 1, 4);

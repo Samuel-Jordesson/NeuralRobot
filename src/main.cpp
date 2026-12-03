@@ -1,3 +1,4 @@
+#include <fstream>
 #include <GL/glew.h>
 #include <glm/gtx/quaternion.hpp>
 #include <GLFW/glfw3.h>
@@ -259,6 +260,23 @@ int main(int argc, char** argv) {
     if (argc == 1) args.freeEdit = args.menu = true; // versão de desenvolvimento abre no editor
 #endif
     const bool shotMode = args.shot != nullptr || args.mocapIn != nullptr;
+
+    // API gráfica: com "vulkan=1" no settings.ini o OpenGL do jogo roda sobre o Vulkan (Zink do Mesa).
+    // Precisa ser antes de criar o contexto; GA_GL=1 no ambiente força o OpenGL nativo.
+    if (!getenv("GA_GL") && !getenv("MESA_LOADER_DRIVER_OVERRIDE")) {
+        std::vector<std::string> cand = {std::string(GA_ROOT) + "/settings.ini"};
+        std::error_code ec;
+        std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (!ec) cand.insert(cand.begin(), (exe.parent_path() / "settings.ini").string());
+        for (const std::string& pth : cand) {
+            std::ifstream in(pth);
+            if (!in) continue;
+            std::string line;
+            while (std::getline(in, line))
+                if (line == "vulkan=1" || line == "vulkan=true") setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1);
+            break;
+        }
+    }
 
     // No Wayland o GLFW carrega o libdecor-gtk, que aborta no GNOME novo; e o GLEW
     // do Ubuntu só funciona com GLX. Usa X11 (XWayland) quando disponível.
@@ -649,7 +667,7 @@ int main(int argc, char** argv) {
         st.panels.clear();
         st.panels.push_back({glm::translate(glm::mat4(1.0f), c - glm::vec3(0.0f, 0.05f, 0.0f)) *
                          glm::scale(glm::mat4(1.0f), glm::vec3(600.0f, 0.1f, 600.0f)),
-                     glm::vec3(0.035f, 0.036f, 0.04f), 3, ""});
+                     glm::vec3(0.035f, 0.035f, 0.037f), 10, ""}); // chão fosco (sem reflexo)
         if (coat.ok() && wearCoat) coat.addCoat(st, st.characterModel, st.bones, st.characterHide);
         if (coat.ok() && wearHat) coat.addHat(st, st.characterModel, st.bones);
     };
@@ -1264,7 +1282,7 @@ int main(int argc, char** argv) {
     // andando/correndo: o golpe vale só da cintura para cima (pernas continuam na locomoção)
     bool comboMoving = false;
     float comboUpperOnly = 0.0f; // 0 = golpe de corpo inteiro (parado), 1 = só tronco e braços
-    float comboT = 0.0f, comboExitT = -1.0f, hitStop = 0.0f, comboYaw = 0.0f;
+    float comboT = 0.0f, comboExitT = -1.0f, hitStop = 0.0f, comboYaw = 0.0f, punchShake = 0.0f;
     bool comboQueued = false, comboHit1 = false, comboHit2 = false;
     int comboTarget = -1;
     glm::vec3 fightHandL(0.0f); // mão esquerda no mundo (quadro anterior): o inimigo seguro vai junto com ela
@@ -1653,8 +1671,12 @@ int main(int argc, char** argv) {
             if (clicks > 1 && !second && comboStage == 1 && comboT > kComboStart + 0.1f) { lmbPressed = true; second = true; }
         }
         // --- combo de socos: clique sem arma. Clique durante o 1º golpe fica guardado e emenda o 2º.
-        auto pickComboTarget = [&]() { // inimigo vivo mais perto na frente (até 2,2 m): vira para ele
-            float best = 2.2f;
+        // Escolha do alvo como nos jogos AAA (Arkham/Spider-Man/God of War): pontua cada inimigo por
+        // distância e por quanto está na direção da câmera/do corpo; o alvo do golpe anterior tem
+        // preferência (o combo não pula de um para outro à toa). Alcance de 4,5 m: o golpe "puxa" até ele.
+        auto pickComboTarget = [&]() {
+            glm::vec3 fwdC(std::sin(cam.yaw), 0.0f, std::cos(cam.yaw)), fwdB(std::sin(charYaw), 0.0f, std::cos(charYaw));
+            float bestScore = 1e9f;
             int bi = -1;
             for (size_t i = 0; i < squad.soldiers.size(); ++i) {
                 const Soldier& s = *squad.soldiers[i];
@@ -1662,10 +1684,12 @@ int main(int argc, char** argv) {
                 glm::vec3 d = s.body.pos - body.pos;
                 d.y = 0.0f;
                 float l = glm::length(d);
-                glm::vec3 fwdC(std::sin(cam.yaw), 0.0f, std::cos(cam.yaw)), fwdB(std::sin(charYaw), 0.0f, std::cos(charYaw));
-                if (l < 1e-3f || l > best || std::max(glm::dot(d / l, fwdC), glm::dot(d / l, fwdB)) < 0.3f) continue;
-                best = l;
-                bi = (int)i;
+                if (l < 1e-3f) { bi = (int)i; break; }
+                if (l > 4.5f || std::fabs(s.body.pos.y - body.pos.y) > 1.2f) continue;
+                float facing = std::max(glm::dot(d / l, fwdC), glm::dot(d / l, fwdB));
+                if (facing < (l < 1.4f ? -0.2f : 0.35f)) continue; // bem perto vale até de lado
+                float score = l + (1.0f - facing) * 2.5f - ((int)i == comboTarget ? 0.8f : 0.0f);
+                if (score < bestScore) { bestScore = score; bi = (int)i; }
             }
             return bi;
         };
@@ -2146,10 +2170,15 @@ int main(int argc, char** argv) {
                     bool closing = (comboStage == 1 && comboT < kCombo1Hit) || (comboStage == 2 && comboT > kCombo1Exit && comboT < kCombo2Hit);
                     static float slid = 0.0f; // quanto já escorregou neste golpe (limitado: pé no chão não patina)
                     if (comboT < 0.05f) slid = 0.0f;
-                    if (false && closing && l > 1.0f && slid < 0.5f) { // (desligado: patinava) só vira para o alvo
-                        float stepLen = std::min({l - 1.0f, 1.6f * dt, 0.5f - slid});
-                        body.pos += d / l * stepLen;
-                        slid += stepLen;
+                    // "motion warping": durante a preparação o corpo avança só o que falta para o punho
+                    // chegar na cabeça dele exatamente no quadro do impacto (nunca passa do ponto)
+                    const float hitAt = comboStage == 1 ? kCombo1Hit : kCombo2Hit;
+                    const float ideal = 0.85f;
+                    if (closing && l > ideal && hitAt > prevT && slid < 3.5f) {
+                        float frac = glm::clamp((comboT - prevT) / (hitAt - prevT), 0.0f, 1.0f);
+                        float stepLen = std::min({(l - ideal) * frac, 7.0f * dt, 3.5f - slid});
+                        glm::vec3 np = body.pos + d / l * stepLen;
+                        if (world.raycast(body.pos + glm::vec3(0, 0.9f, 0), d / l, stepLen + 0.3f) >= stepLen + 0.3f) { body.pos = np; slid += stepLen; }
                     }
                 }
             }
@@ -2165,20 +2194,29 @@ int main(int argc, char** argv) {
             auto strike = [&](bool uppercut) {
                 glm::vec3 fwd(std::sin(charYaw), 0.0f, std::cos(charYaw));
                 int hitI = -1;
-                float best = 1.5f;
+                float best = 1.6f;
+                // alvo travado do golpe: acerta garantido se chegou perto (o warping já levou até ele)
+                if (comboTarget >= 0 && comboTarget < (int)squad.soldiers.size() && squad.soldiers[comboTarget]->alive) {
+                    glm::vec3 d = squad.soldiers[comboTarget]->body.pos - body.pos;
+                    d.y = 0.0f;
+                    if (glm::length(d) < 1.8f) hitI = comboTarget;
+                }
+                if (hitI < 0)
                 for (size_t i = 0; i < squad.soldiers.size(); ++i) {
                     const Soldier& s = *squad.soldiers[i];
                     if (!s.alive) continue;
                     glm::vec3 d = s.body.pos - body.pos;
                     d.y = 0.0f;
                     float l = glm::length(d);
-                    if (l < best && l > 1e-3f && glm::dot(d / l, fwd) > 0.45f) { best = l; hitI = (int)i; }
+                    if (l < best && l > 1e-3f && glm::dot(d / l, fwd) > 0.3f) { best = l; hitI = (int)i; }
                 }
                 if (hitI < 0) return;
+                comboTarget = hitI;
                 Soldier& s = *squad.soldiers[hitI];
                 glm::vec3 head = glm::vec3(s.model * s.globals[HEAD][3]);
-                hitStop = uppercut ? 0.10f : 0.07f;
-                cam.kick += uppercut ? 0.06f : 0.035f;
+                hitStop = uppercut ? 0.12f : 0.085f; // congela os dois no impacto (peso do golpe)
+                cam.kick += uppercut ? 0.08f : 0.05f;
+                punchShake = uppercut ? 1.0f : 0.65f;
                 // lado do golpe: o punho mais perto da cabeça dele, à esquerda ou à direita dele
                 const glm::mat4 approxM = glm::translate(glm::mat4(1.0f), body.pos) * glm::rotate(glm::mat4(1.0f), charYaw, glm::vec3(0, 1, 0));
                 const glm::vec3 hl = glm::vec3(approxM * globals[HAND_L][3]), hr = glm::vec3(approxM * globals[HAND_R][3]);
@@ -2652,7 +2690,8 @@ int main(int argc, char** argv) {
             for (Door& d : arena.extraDoors) d.update(world, pushers, dt);
             assets.stepDynamics(world, scene.props, pushers, dt); // objetos com física
             robots.update(dt);
-            float hurt = squad.update(world, {visualPos, body.vel, playerAlive, 1.3f - std::max(coverCrouch * 0.95f, crouchW * 0.45f)}, enemyFx, dt);
+            float hurt = squad.update(world, {visualPos, body.vel, playerAlive, 1.3f - std::max(coverCrouch * 0.95f, crouchW * 0.45f)}, enemyFx,
+                                     hitStop > 0.0f ? dt * 0.08f : dt); // impacto: o inimigo também congela
             enemyFx.update(world, dt);
 #if GA_EDITOR
             const bool immortal = gfx.immortal;
@@ -2736,6 +2775,14 @@ int main(int argc, char** argv) {
             for (RenderScene::Panel& pn : scene.panels) // imagem da folha da porta: caminho a partir da raiz
                 if (!pn.image.empty() && pn.image[0] != '/') pn.image = root + "/" + pn.image;
             scene.view = cam.view;
+            if (punchShake > 0.0f) { // tremor curto do soco (some em ~0,2 s)
+                static float shT = 0.0f;
+                shT += dt;
+                float a = punchShake * punchShake * 0.012f;
+                scene.view = glm::rotate(glm::mat4(1.0f), a * std::sin(shT * 71.0f), glm::vec3(0, 0, 1)) *
+                             glm::rotate(glm::mat4(1.0f), a * std::sin(shT * 53.0f + 1.3f), glm::vec3(1, 0, 0)) * scene.view;
+                punchShake = std::max(0.0f, punchShake - dt * 5.0f);
+            }
             scene.proj = glm::perspective(cam.fov(), (float)fbw / fbh, 0.05f, 1000.0f);
             scene.camPos = cam.pos;
             scene.debugWeights = debugWeights;
@@ -2844,6 +2891,35 @@ int main(int argc, char** argv) {
             }
             const size_t propsBefore = scene.props.size();
             if (sceneId >= 0) shapeProps(layouts[sceneId], scene.props);
+            scene.outlines.clear(); // contorno na silhueta: o selecionado (editor) ou tudo (botão Depurar)
+            {
+                const bool ed = freeEdit.active(), dbg = freeEdit.debugLines();
+                const glm::vec3 kOrange(1.0f, 0.55f, 0.1f);
+                std::vector<int> selP, selS;
+                if (ed) freeEdit.selection(selP, selS);
+                auto has = [](const std::vector<int>& v, int i) { return std::find(v.begin(), v.end(), i) != v.end(); };
+                for (size_t i = 0; i < scene.props.size(); ++i) { // modelos do cenário e formas
+                    const bool shape = i >= propsBefore;
+                    const bool sel = shape ? has(selS, (int)(i - propsBefore)) : has(selP, (int)i);
+                    if (scene.props[i].mesh && (sel || dbg))
+                        scene.outlines.push_back({scene.props[i].mesh, scene.props[i].model, nullptr, 0, sel ? kOrange : glm::vec3(0.35f, 0.8f, 1.0f)});
+                }
+                const bool startSel = ed && freeEdit.startSelected();
+                if (scene.character && scene.bones && (startSel || dbg)) // personagem: verde
+                    scene.outlines.push_back({scene.character, scene.characterModel, scene.bones, scene.characterHide,
+                                              startSel ? kOrange : glm::vec3(0.3f, 0.86f, 0.43f)});
+                for (size_t i = 0; i < squad.count() && i < scene.actors.size(); ++i) { // inimigos: vermelho
+                    const bool sel = ed && freeEdit.spawnSelected((int)i);
+                    if (sel || dbg)
+                        scene.outlines.push_back({scene.actors[i].mesh, scene.actors[i].model, scene.actors[i].bones, scene.actors[i].hide,
+                                                  sel ? kOrange : glm::vec3(0.92f, 0.27f, 0.24f)});
+                }
+                for (size_t i = 0; i < loadout.items.size() && i < scene.guns.size(); ++i) { // armas: amarelo
+                    const bool sel = ed && freeEdit.gunSelected((int)i);
+                    if (sel || dbg)
+                        scene.outlines.push_back({scene.guns[i].mesh, scene.guns[i].model, nullptr, 0, sel ? kOrange : glm::vec3(0.94f, 0.78f, 0.31f)});
+                }
+            }
             scene.dof = RenderScene::Dof();
             if (animEdit.active()) {
                 // câmera de cena: prévia numa textura do tamanho da janela (mostrada em 16:9 embaixo)

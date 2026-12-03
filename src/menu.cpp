@@ -343,8 +343,12 @@ Action drawGameMenu(GraphicsSettings& gs, bool& changed) {
             quality |= onOff("Oclusão de ambiente", &gs.ssao);
             quality |= onOff("Luz volumétrica", &gs.volumetric);
             quality |= onOff("Bloom", &gs.bloom);
-            float scale = gs.renderScale * 100.0f;
-            if (slide("Resolução interna", &scale, 50.0f, 100.0f, "%.0f%%")) { gs.renderScale = scale / 100.0f; quality = true; }
+            static const char* fsrN[] = {"Desligado", "Qualidade", "Equilibrado", "Desempenho", "Ultra desempenho"};
+            if (chooser("AMD FSR", &gs.fsr, fsrN, 5)) { gs.renderScale = GraphicsSettings::fsrScale(gs.fsr); quality = true; }
+            if (gs.fsr == 0) {
+                float scale = gs.renderScale * 100.0f;
+                if (slide("Resolução interna", &scale, 50.0f, 100.0f, "%.0f%%")) { gs.renderScale = scale / 100.0f; quality = true; }
+            }
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
@@ -353,6 +357,7 @@ Action drawGameMenu(GraphicsSettings& gs, bool& changed) {
             ImGui::Dummy(ImVec2(0, 8 * g_scale));
             any |= slide("Campo de visão", &gs.fov, 50.0f, 90.0f, "%.0f°");
             any |= onOff("Sincronização vertical", &gs.vsync);
+            any |= onOff("Vulkan (reiniciar)", &gs.vulkan);
             any |= onOff("Mostrar FPS", &gs.showFps);
             ImGui::EndChild();
             ImGui::EndTabItem();
@@ -467,9 +472,18 @@ Action drawPauseMenu(GraphicsSettings& gs, bool& changed, bool asWindow) {
             }
 
             section("Tela");
+            {
+                const char* fsrN[] = {"Desligado", "Qualidade (77%)", "Equilibrado (67%)", "Desempenho (59%)", "Ultra desempenho (50%)"};
+                if (combo("AMD FSR 1.0", "##fsr", &gs.fsr, fsrN, 5,
+                          "Desenha em resolução menor e aumenta para a tela com nitidez (mais FPS)")) {
+                    gs.renderScale = GraphicsSettings::fsrScale(gs.fsr);
+                    quality = true;
+                }
+                if (gs.fsr > 0) any |= sliderF("Nitidez do FSR", "##fsrsharp", &gs.fsrSharpness, 0.0f, 2.0f, "%.2f (0 = mais nítido)");
+            }
             int scalePct = (int)std::lround(gs.renderScale * 100.0f);
             label("Resolução interna", "Abaixo de 100% roda mais leve, mas a imagem fica mais macia");
-            if (ImGui::SliderInt("##scale", &scalePct, 50, 100, "%d%%")) {
+            if (gs.fsr == 0 && ImGui::SliderInt("##scale", &scalePct, 50, 100, "%d%%")) {
                 gs.renderScale = scalePct / 100.0f;
                 quality = true;
             }
@@ -483,6 +497,8 @@ Action drawPauseMenu(GraphicsSettings& gs, bool& changed, bool asWindow) {
             quality |= checkbox("FXAA", "##fxaa", &gs.fxaa, "Suaviza bordas e brilhos finos (custo baixo)");
             any |= sliderF("Campo de visão", "##fov", &gs.fov, 50.0f, 90.0f, "%.0f°");
             any |= checkbox("Sincronização vertical", "##vsync", &gs.vsync, "Trava no Hz do monitor, evita cortes na imagem");
+            any |= checkbox("Usar Vulkan (reiniciar)", "##vulkan", &gs.vulkan,
+                            "Roda o jogo sobre o Vulkan (Zink). Feche e abra o jogo para valer");
             any |= checkbox("Mostrar FPS", "##fps", &gs.showFps);
 #if GA_EDITOR
             any |= checkbox("Jogador imortal", "##immortal", &gs.immortal,
